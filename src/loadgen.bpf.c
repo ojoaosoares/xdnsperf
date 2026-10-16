@@ -91,7 +91,7 @@ struct dnshdr {
 /* Randomises UDP src-port + DNS TxID, updates checksum incrementally,  */
 /* then returns XDP_TX to eject the packet directly onto the wire.      */
 /* ------------------------------------------------------------------ */
-SEC("xdp/dns_mutator")
+SEC("xdp")
 int dns_mutator(struct xdp_md *ctx)
 {
     void *data     = (void *)(long)ctx->data;
@@ -162,7 +162,7 @@ aborted:
 /* Redirects matching packets to AF_XDP socket (queue 0 in xsk_map).   */
 /* All other traffic passes through normally.                           */
 /* ------------------------------------------------------------------ */
-SEC("xdp/dns_receiver")
+SEC("xdp")
 int dns_receiver(struct xdp_md *ctx)
 {
     void *data     = (void *)(long)ctx->data;
