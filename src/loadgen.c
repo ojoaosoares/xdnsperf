@@ -341,6 +341,7 @@ typedef struct LoadgenApp {
     uint64_t           target_rate;
     int                batch_size;
     int                num_clients;
+    bool               csv_output;
 
     uint8_t            src_mac[6];
     uint8_t            dst_mac[6];
@@ -816,13 +817,13 @@ static void *stats_worker(void *arg)
         double p99      = lat_percentile(&snap, 99.0);
         double p999     = lat_percentile(&snap, 99.9);
 
-        printf("[%d s] Queries sent: %lu, Queries completed: %lu, Queries lost: %lu (%.2f%%)\n",
+        if (!app->csv_output) printf("[%d s] Queries sent: %lu, Queries completed: %lu, Queries lost: %lu (%.2f%%)\n",
                sec, tx, rx, lost, loss_pct);
-        printf("  QPS Atual (TX): %lu q/s  |  RX: %lu q/s\n", delta_tx, delta_rx);
+        if (!app->csv_output) printf("  QPS Atual (TX): %lu q/s  |  RX: %lu q/s\n", delta_tx, delta_rx);
         if (snap.total > 0) {
-            printf("  [Latencia] mean: %.3f ms, min: %.3f ms, max: %.3f ms, stdev: %.3f ms\n",
+            if (!app->csv_output) printf("  [Latencia] mean: %.3f ms, min: %.3f ms, max: %.3f ms, stdev: %.3f ms\n",
                    mean_ms, min_ms, max_ms, stdev_ms);
-            printf("  [Latencia] p50: %.3f ms, p90: %.3f ms, p95: %.3f ms, p99: %.3f ms, p99.9: %.3f ms\n",
+            if (!app->csv_output) printf("  [Latencia] p50: %.3f ms, p90: %.3f ms, p95: %.3f ms, p99: %.3f ms, p99.9: %.3f ms\n",
                    p50, p90, p95, p99, p999);
         }
         fflush(stdout);
@@ -859,6 +860,24 @@ static void print_final_dnsperf_summary(LoadgenApp *app, double duration)
             snap.max_us = app->workers[i].lat.max_us;
     }
 
+    if (app->csv_output) {
+        printf("CSV:%lu,%lu,%.0f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%lu,%lu\n",
+               tx, rx, qps,
+               lat_mean(&snap),
+               lat_percentile(&snap, 50.0),
+               lat_percentile(&snap, 75.0),
+               lat_percentile(&snap, 90.0),
+               lat_percentile(&snap, 95.0),
+               lat_percentile(&snap, 99.0),
+               lat_percentile(&snap, 99.9),
+               snap.total > 0 ? (double)snap.min_us / 1000.0 : 0.0,
+               (double)snap.max_us / 1000.0,
+               lat_stdev(&snap),
+               loss_pct,
+               lost,
+               app->target_rate);
+        return;
+    }
     printf("\n");
     printf("Statistics:\n\n");
     printf("  Queries sent:         %lu\n", tx);
@@ -983,6 +1002,7 @@ int main(int argc, char *argv[])
         {"rate",      required_argument, 0, 'r'},
         {"domain",    required_argument, 0, 'q'},
         {"batch",     required_argument, 0, 'b'},
+        {"csv",       no_argument,       0, 1001},
         {"dst-mac",   required_argument, 0, 'm'},
         {"help",      no_argument,       0, 'h'},
         {0, 0, 0, 0}
@@ -998,6 +1018,7 @@ int main(int argc, char *argv[])
         case 'r': g_app.target_rate = (uint64_t)atoll(optarg); break;
         case 'q': strncpy(g_app.domain, optarg, 255); break;
         case 'b': g_app.batch_size = atoi(optarg); break;
+        case 1001: g_app.csv_output = true; break;
         case 'm': strncpy(custom_dst_mac, optarg, 63); break;
         case 'h': print_usage(argv[0]); return 0;
         default:  print_usage(argv[0]); return 1;
