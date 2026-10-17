@@ -324,6 +324,8 @@ typedef struct {
 
     /* Per-worker TxID timestamp tracking table (65536 entries = 512KB) */
     uint64_t           tx_timestamps[65536];
+    uint16_t           frame_lens[NUM_FRAMES];
+    uint16_t           ts_offsets[NUM_FRAMES];
 } XskWorker;
 
 /* ------------------------------------------------------------------ */
@@ -337,6 +339,7 @@ typedef struct LoadgenApp {
     int                ifindex;
     char               server_ip[64];
     char               domain[256];
+    char               trace_file[256];
     int                duration_s;
     uint64_t           target_rate;
     int                batch_size;
@@ -431,6 +434,35 @@ static int xsk_mmap_ring(int fd, int opt, XskRing *ring, uint32_t size)
     return 0;
 }
 
+#define MAX_TRACE_DOMAINS 16384
+static char g_trace_domains[MAX_TRACE_DOMAINS][256];
+static int  g_num_trace_domains = 0;
+
+static int load_trace_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror("fopen trace file");
+        return -1;
+    }
+    char line[512];
+    g_num_trace_domains = 0;
+    while (fgets(line, sizeof(line), f) && g_num_trace_domains < MAX_TRACE_DOMAINS) {
+        char dom[256] = {0};
+        if (sscanf(line, "%255s", dom) == 1) {
+            int l = strlen(dom);
+            if (l > 0 && dom[l-1] == '.') dom[l-1] = 0;
+            if (strlen(dom) > 0) {
+                strncpy(g_trace_domains[g_num_trace_domains], dom, 255);
+                g_num_trace_domains++;
+            }
+        }
+    }
+    fclose(f);
+    printf("Carregados %d domínios únicos da trace '%s'\n", g_num_trace_domains, path);
+    return g_num_trace_domains;
+}
+
 static int init_xsk_worker(XskWorker *w)
 {
     XskSocket *xsk = &w->xsk;
@@ -497,10 +529,21 @@ static int init_xsk_worker(XskWorker *w)
     __sync_synchronize();
     *xsk->fill.producer = f_prod + xsk->fill.size;
 
-    /* 7. Pre-populate TX frames with base DNS template */
+    /* 7. Pre-populate TX frames with DNS queries */
     for (uint32_t i = RX_FRAMES_COUNT; i < NUM_FRAMES; i++) {
         uint8_t *frame = (uint8_t *)xsk->umem_area + (uint64_t)i * FRAME_SIZE;
-        memcpy(frame, app->template_buf, app->template_len);
+        const char *dom = app->domain;
+        if (g_num_trace_domains > 0) {
+            int d_idx = (w->id * 2048 + (i - RX_FRAMES_COUNT)) % g_num_trace_domains;
+            dom = g_trace_domains[d_idx];
+        }
+        int ts_off = 0;
+        int len = build_dns_query_packet(frame, FRAME_SIZE,
+                                         app->src_mac, app->dst_mac,
+                                         app->src_ip, app->dst_ip,
+                                         55555, dom, &ts_off);
+        w->frame_lens[i] = len;
+        w->ts_offsets[i] = ts_off;
     }
     xsk->tx_frame_idx = RX_FRAMES_COUNT;
 
@@ -661,8 +704,7 @@ static void *tx_worker(void *arg)
     XskRing *tx   = &w->xsk.tx;
     XskRing *comp = &w->xsk.comp;
     void *umem    = w->xsk.umem_area;
-    int pkt_len   = app->template_len;
-    int ts_offset = app->ts_offset;
+    /* Packet length & ts_offset resolved per-frame */
     int batch_sz  = app->batch_size;
 
     /* Per-worker rate limit */
@@ -747,11 +789,13 @@ static void *tx_worker(void *arg)
 
             /* Record send timestamp indexed by host TxID */
             w->tx_timestamps[txid_host] = send_ns;
-            memcpy(pkt + ts_offset, &send_ns, 8);
+            int cur_ts_off = w->ts_offsets[cur_frame];
+            int cur_pkt_len = w->frame_lens[cur_frame];
+            memcpy(pkt + cur_ts_off, &send_ns, 8);
 
             uint32_t slot = (t_prod + i) & tx->mask;
             desc_ring[slot].addr = f_addr;
-            desc_ring[slot].len  = pkt_len;
+            desc_ring[slot].len  = cur_pkt_len;
         }
 
         __sync_synchronize();
@@ -971,6 +1015,7 @@ static void print_usage(const char *prog)
     printf("  -d, --duration  <seg>     Duração do teste em segundos (padrão: %d)\n", DEFAULT_DURATION);
     printf("  -r, --rate      <qps>     Taxa alvo total em QPS (0 = ilimitado, padrão: %d)\n", DEFAULT_RATE);
     printf("  -q, --domain    <nome>    Nome de domínio a consultar (padrão: %s)\n", DEFAULT_DOMAIN);
+    printf("  -f, --file      <arquivo> Arquivo de queries DNS (formato dnsperf)\n");
     printf("  -b, --batch     <num>     Tamanho do lote por envio/recepção (padrão: %d)\n", DEFAULT_BATCH);
     printf("  -m, --dst-mac   <mac>     MAC de destino (auto-detectado via ARP se omitido)\n");
     printf("  -h, --help                Exibe este menu de ajuda\n");
@@ -1001,6 +1046,7 @@ int main(int argc, char *argv[])
         {"duration",  required_argument, 0, 'd'},
         {"rate",      required_argument, 0, 'r'},
         {"domain",    required_argument, 0, 'q'},
+        {"file",      required_argument, 0, 'f'},
         {"batch",     required_argument, 0, 'b'},
         {"csv",       no_argument,       0, 1001},
         {"dst-mac",   required_argument, 0, 'm'},
@@ -1009,7 +1055,7 @@ int main(int argc, char *argv[])
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:b:m:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:f:b:m:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c': g_app.num_clients = atoi(optarg); break;
         case 'i': strncpy(g_app.ifname, optarg, IFNAMSIZ - 1); break;
@@ -1017,6 +1063,7 @@ int main(int argc, char *argv[])
         case 'd': g_app.duration_s = atoi(optarg); break;
         case 'r': g_app.target_rate = (uint64_t)atoll(optarg); break;
         case 'q': strncpy(g_app.domain, optarg, 255); break;
+        case 'f': strncpy(g_app.trace_file, optarg, 255); break;
         case 'b': g_app.batch_size = atoi(optarg); break;
         case 1001: g_app.csv_output = true; break;
         case 'm': strncpy(custom_dst_mac, optarg, 63); break;
@@ -1118,6 +1165,14 @@ int main(int argc, char *argv[])
     }
     printf("eBPF XDP dns_receiver anexado com sucesso a %s (ifindex=%d).\n",
            g_app.ifname, g_app.ifindex);
+
+    /* Load trace file if provided */
+    if (strlen(g_app.trace_file) > 0) {
+        if (load_trace_file(g_app.trace_file) < 0) {
+            fprintf(stderr, "Erro ao carregar arquivo de trace %s\n", g_app.trace_file);
+            return 1;
+        }
+    }
 
     /* Initialize workers */
     printf("Inicializando %d workers AF_XDP...\n", g_app.num_clients);
