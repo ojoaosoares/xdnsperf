@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * xdp-dns-loadgen — Ultra-high-performance DNS Load Generator (C + libbpf + AF_XDP)
+ * xdnsperf — Ultra-high-performance DNS Load Generator (C + libbpf + AF_XDP)
  *
  * Designed to saturate 10GbE+ links without client CPU bottlenecking.
  *
@@ -1022,7 +1022,7 @@ int main(int argc, char *argv[])
     signal(SIGTERM, sig_handler);
 
     printf("=================================================================\n");
-    printf("   XDP-DNS-LOADGEN: High-Performance DNS Load Generator         \n");
+    printf("   XDNSPERF: High-Performance DNS Load Generator         \n");
     printf("=================================================================\n");
     printf("Interface:  %s\n", g_app.ifname);
     printf("Alvo:       %s:53\n", g_app.server_ip);

@@ -1,4 +1,4 @@
-# xdp-dns-loadgen Makefile
+# xdnsperf Makefile
 #
 # Requer:
 #   clang + clang-15, bpftool, libbpf (local em LIBBPF_DIR)
@@ -38,7 +38,7 @@ BPF_SRC   = $(SRC_DIR)/loadgen.bpf.c
 BPF_OBJ   = $(OBJ_DIR)/loadgen.bpf.o
 SKEL_HDR  = $(INC_DIR)/loadgen.skel.h
 USER_SRC  = $(SRC_DIR)/loadgen.c
-TARGET    = $(BIN_DIR)/loadgen
+TARGET    = $(BIN_DIR)/xdnsperf
 
 # ----------------------------------------------------------------
 # Flags

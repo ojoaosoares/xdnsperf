@@ -1,4 +1,4 @@
-# xdp-dns-loadgen
+# xdnsperf
 
 Gerador de carga DNS de alta performance usando **XDP + AF_XDP**, projetado para saturar links 10GbE sem gargalar a CPU do cliente.
 
@@ -107,7 +107,7 @@ Um timestamp de 64 bits (CLOCK_MONOTONIC_RAW, nanossegundos) é embutido no payl
 
 ## Diferenças em relação ao dnsperf
 
-| Aspecto | dnsperf | xdp-dns-loadgen |
+| Aspecto | dnsperf | xdnsperf |
 |---------|---------|-----------------|
 | TX path | socket UDP | `bpf_prog_test_run` (in-kernel) |
 | RX path | socket UDP | AF_XDP zero-copy |
