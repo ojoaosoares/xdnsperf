@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * xdnsperf — Ultra-high-performance DNS Load Generator (C + libbpf + AF_XDP)
+ * xdnsperf — Multi-Core Ultra-High-Performance DNS Load Generator
  *
- * Designed to saturate 10GbE+ links without client CPU bottlenecking.
+ * Designed to saturate 10GbE / 40GbE / 100GbE links without client CPU bottlenecking.
  *
  * Architecture:
- *   - TX: AF_XDP TX ring (with batching, zero copy / copy fallback, pre-allocated UMEM
- *         frames, fast incremental checksum update, and bitwise PRNG).
- *         Also supports --mode bpf-test via bpf_prog_test_run_opts for kernels supporting
- *         live frames.
- *   - RX: Hooked via eBPF XDP program (dns_receiver) redirecting UDP:53 ingress traffic
- *         directly into AF_XDP RX ring via bpf_redirect_map.
- *   - Latency: 64-bit nanosecond send timestamp embedded into DNS payload, recovered
- *              from server response for per-packet RTT calculation without per-TxID tracking.
- *   - Metrics: Real-time 1s stats and final summary matching dnsperf format and metrics.
+ *   - Multi-Worker (-c <threads>): Allocates dedicated AF_XDP sockets per queue/core.
+ *   - TX: Zero-overhead AF_XDP TX ring with UMEM batching, fast Xorshift32 PRNG,
+ *         incremental UDP checksum updates, and zero mutex contention.
+ *   - RX: eBPF XDP hook (dns_receiver) redirecting UDP:53 ingress traffic via
+ *         bpf_redirect_map across hardware RSS queues directly to AF_XDP RX rings.
+ *   - Latency: Dedicated lock-free per-worker TxID timestamp table in CPU L2 cache,
+ *              aggregated asynchronously without locking in the fast path.
+ *   - Output: Real-time 1s stats and final summary in dnsperf-compatible format.
  */
 
 #define _GNU_SOURCE
@@ -27,6 +26,7 @@
 #include <signal.h>
 #include <time.h>
 #include <pthread.h>
+#include <sched.h>
 #include <math.h>
 #include <getopt.h>
 #include <fcntl.h>
@@ -50,7 +50,7 @@
 #include "loadgen.skel.h"
 
 /* ------------------------------------------------------------------ */
-/* Defaults and Tuning Constants                                       */
+/* Defaults and Constants                                              */
 /* ------------------------------------------------------------------ */
 #define DNS_PORT              53
 #define DEFAULT_IFACE         "enp1s0f0"
@@ -58,20 +58,21 @@
 #define DEFAULT_DOMAIN        "example.com"
 #define DEFAULT_DURATION      30
 #define DEFAULT_RATE          0           /* 0 = unlimited                 */
-#define DEFAULT_REPEAT        500000      /* for bpf-test mode             */
 #define DEFAULT_BATCH         256
+#define DEFAULT_CLIENTS       1
+#define MAX_WORKERS           32
 
-/* UMEM Configuration */
+/* Per-Worker UMEM Configuration */
 #define FRAME_SIZE            4096
-#define NUM_FRAMES            8192        /* 32 MiB total UMEM             */
+#define NUM_FRAMES            4096        /* 16 MiB per worker UMEM        */
 #define UMEM_SIZE             ((uint64_t)NUM_FRAMES * FRAME_SIZE)
 #define RX_FRAMES_COUNT       (NUM_FRAMES / 2)
 #define TX_FRAMES_COUNT       (NUM_FRAMES / 2)
 
 #define RING_SIZE_RX          2048
 #define RING_SIZE_TX          2048
-#define RING_SIZE_FILL        4096
-#define RING_SIZE_COMP        4096
+#define RING_SIZE_FILL        2048
+#define RING_SIZE_COMP        2048
 
 #define SOL_XDP               283
 
@@ -81,16 +82,6 @@
 #ifndef XDP_FLAGS_DRV_MODE
 #define XDP_FLAGS_DRV_MODE    (1U << 2)
 #endif
-
-/* Stats counter indices */
-#define STAT_TX_SENT          0
-#define STAT_RX_RECEIVED      1
-#define STAT_RX_DROPPED       2
-#define STAT_TX_FAIL          3
-#define NUM_STATS             4
-
-/* Offset in DNS question after QNAME+QTYPE+QCLASS where timestamp is embedded */
-#define TS_PADDING_BYTES      8
 
 /* ------------------------------------------------------------------ */
 /* High-Resolution Latency Histogram                                  */
@@ -129,7 +120,7 @@ static double lat_percentile(const LatencyHist *h, double p)
     for (int i = 0; i < LAT_BUCKETS; i++) {
         cum += h->counts[i];
         if (cum >= target)
-            return (double)i / 1000.0; /* µs -> ms */
+            return (double)i / 1000.0;
     }
     return (double)(LAT_BUCKETS - 1) / 1000.0;
 }
@@ -187,9 +178,6 @@ static inline uint64_t get_time_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
-/* ------------------------------------------------------------------ */
-/* Checksum Calculation & Incremental Updates                         */
-/* ------------------------------------------------------------------ */
 static inline uint16_t csum16(const void *buf, int len)
 {
     uint32_t sum = 0;
@@ -208,7 +196,6 @@ static inline uint16_t csum_update16(uint16_t old_csum, uint16_t old_val, uint16
     return (uint16_t)(~csum);
 }
 
-/* Fast bitwise PRNG (Xorshift32) for line-rate entropy */
 static inline uint32_t fast_rand32(uint32_t *state)
 {
     uint32_t x = *state;
@@ -242,19 +229,16 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
     if (max_len < 256) return -1;
     memset(buf, 0, max_len);
 
-    /* Ethernet */
     struct ether_header *eth = (struct ether_header *)buf;
     memcpy(eth->ether_shost, src_mac, 6);
     memcpy(eth->ether_dhost, dst_mac, 6);
     eth->ether_type = htons(ETHERTYPE_IP);
 
-    /* Pointers */
     struct iphdr *ip = (struct iphdr *)(eth + 1);
     struct udphdr *udp = (struct udphdr *)(ip + 1);
     DnsHdr *dns = (DnsHdr *)(udp + 1);
     uint8_t *qname_ptr = (uint8_t *)(dns + 1);
 
-    /* Encode QNAME */
     char tmp[256];
     strncpy(tmp, domain, 255);
     tmp[255] = 0;
@@ -268,35 +252,30 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
         p += l;
         tok = strtok(NULL, ".");
     }
-    *p++ = 0; /* root label */
+    *p++ = 0;
 
-    /* QTYPE A (1) + QCLASS IN (1) */
-    *p++ = 0; *p++ = 1;
-    *p++ = 0; *p++ = 1;
+    *p++ = 0; *p++ = 1; /* Type A */
+    *p++ = 0; *p++ = 1; /* Class IN */
 
-    /* Timestamp slot right after query */
     int ts_off = p - buf;
     if (out_ts_offset) *out_ts_offset = ts_off;
-    memset(p, 0, TS_PADDING_BYTES);
-    p += TS_PADDING_BYTES;
+    memset(p, 0, 8);
+    p += 8;
 
     int dns_len = p - (uint8_t *)dns;
     int udp_len = sizeof(struct udphdr) + dns_len;
     int ip_len  = sizeof(struct iphdr) + udp_len;
     int tot_len = sizeof(struct ether_header) + ip_len;
 
-    /* Fill DNS Header */
     dns->txid    = htons(0x1337);
-    dns->flags   = htons(0x0100); /* Standard query, recursion desired */
+    dns->flags   = htons(0x0100);
     dns->qdcount = htons(1);
 
-    /* Fill UDP Header */
     udp->source = htons(src_port);
     udp->dest   = htons(DNS_PORT);
     udp->len    = htons(udp_len);
-    udp->check  = 0; /* Updated dynamically */
+    udp->check  = 0;
 
-    /* Fill IPv4 Header */
     ip->ihl      = 5;
     ip->version  = 4;
     ip->tos      = 0;
@@ -314,19 +293,44 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
 }
 
 /* ------------------------------------------------------------------ */
-/* Application State                                                  */
+/* Forward declarations                                               */
+/* ------------------------------------------------------------------ */
+struct LoadgenApp;
+
+/* ------------------------------------------------------------------ */
+/* Per-Client / Worker Structure                                      */
 /* ------------------------------------------------------------------ */
 typedef struct {
-    volatile bool      running;
+    int                id;             /* 0 .. num_clients-1 */
+    int                queue_id;       /* NIC queue */
+    struct LoadgenApp *app;
 
-    /* Counters */
+    /* AF_XDP socket & UMEM */
+    XskSocket          xsk;
+
+    /* Per-worker lock-free latency histogram */
+    LatencyHist        lat;
+
+    /* Per-worker atomic counters */
     volatile uint64_t  tx_sent;
     volatile uint64_t  rx_received;
-    volatile uint64_t  tx_dropped;
 
-    /* Latency */
-    LatencyHist        lat;
-    pthread_mutex_t    lat_lock;
+    /* Worker threads */
+    pthread_t          tx_tid;
+    pthread_t          rx_tid;
+
+    /* Per-worker PRNG state */
+    uint32_t           rng_state;
+
+    /* Per-worker TxID timestamp tracking table (65536 entries = 512KB) */
+    uint64_t           tx_timestamps[65536];
+} XskWorker;
+
+/* ------------------------------------------------------------------ */
+/* Global Application State                                           */
+/* ------------------------------------------------------------------ */
+typedef struct LoadgenApp {
+    volatile bool      running;
 
     /* Options */
     char               ifname[IFNAMSIZ];
@@ -335,10 +339,8 @@ typedef struct {
     char               domain[256];
     int                duration_s;
     uint64_t           target_rate;
-    uint32_t           repeat;
-    uint32_t           queue_id;
     int                batch_size;
-    bool               mode_bpf_test;
+    int                num_clients;
 
     uint8_t            src_mac[6];
     uint8_t            dst_mac[6];
@@ -353,20 +355,15 @@ typedef struct {
     /* BPF Skeleton & Objects */
     struct loadgen_bpf *skel;
     int                prog_recv_fd;
-    int                prog_mut_fd;
     int                xsk_map_fd;
-    int                stats_map_fd;
     int                attach_flags;
 
-    /* AF_XDP */
-    XskSocket          xsk;
+    /* Workers */
+    XskWorker          workers[MAX_WORKERS];
 
-    /* Flow steering rule ID */
+    /* Flow steering rule ID (only when num_clients == 1) */
     int                flow_rule_id;
 } LoadgenApp;
-
-#define TXID_SPACE 65536
-static volatile uint64_t g_tx_timestamps[TXID_SPACE];
 
 static LoadgenApp g_app;
 
@@ -433,13 +430,11 @@ static int xsk_mmap_ring(int fd, int opt, XskRing *ring, uint32_t size)
     return 0;
 }
 
-static int init_xsk(LoadgenApp *app)
+static int init_xsk_worker(XskWorker *w)
 {
-    XskSocket *xsk = &app->xsk;
+    XskSocket *xsk = &w->xsk;
+    LoadgenApp *app = w->app;
     int ret;
-
-    struct rlimit rlim = { RLIM_INFINITY, RLIM_INFINITY };
-    setrlimit(RLIMIT_MEMLOCK, &rlim);
 
     /* 1. Create socket */
     xsk->fd = socket(AF_XDP, SOCK_RAW, 0);
@@ -488,11 +483,11 @@ static int init_xsk(LoadgenApp *app)
         xsk_mmap_ring(xsk->fd, XDP_UMEM_COMPLETION_RING, &xsk->comp, comp_sz) < 0 ||
         xsk_mmap_ring(xsk->fd, XDP_RX_RING, &xsk->rx, rx_sz) < 0 ||
         xsk_mmap_ring(xsk->fd, XDP_TX_RING, &xsk->tx, tx_sz) < 0) {
-        fprintf(stderr, "Error mmapping XSK rings\n");
+        fprintf(stderr, "Error mmapping XSK rings for worker %d\n", w->id);
         return -1;
     }
 
-    /* 6. Populate Fill Ring with RX frames (frames 0 .. RX_FRAMES_COUNT-1) */
+    /* 6. Populate Fill Ring with RX frames */
     uint32_t f_prod = *xsk->fill.producer;
     uint64_t *fill_ring = (uint64_t *)xsk->fill.ring;
     for (uint32_t i = 0; i < xsk->fill.size; i++) {
@@ -512,8 +507,8 @@ static int init_xsk(LoadgenApp *app)
     struct sockaddr_xdp sxdp = {
         .sxdp_family   = AF_XDP,
         .sxdp_ifindex  = app->ifindex,
-        .sxdp_queue_id = app->queue_id,
-        .sxdp_flags    = XDP_COPY, /* Copy mode ensures universality across drivers */
+        .sxdp_queue_id = w->queue_id,
+        .sxdp_flags    = XDP_COPY,
     };
     if (bind(xsk->fd, (struct sockaddr *)&sxdp, sizeof(sxdp)) < 0) {
         sxdp.sxdp_flags = 0;
@@ -523,12 +518,15 @@ static int init_xsk(LoadgenApp *app)
         }
     }
 
-    /* 9. Register socket in BPF xsk_map */
-    uint32_t qkey = app->queue_id;
+    /* 9. Register socket in BPF xsk_map at key = queue_id */
+    uint32_t qkey = w->queue_id;
     if (bpf_map_update_elem(app->xsk_map_fd, &qkey, &xsk->fd, BPF_ANY) < 0) {
         perror("bpf_map_update_elem(xsk_map)");
         return -errno;
     }
+
+    lat_init(&w->lat);
+    w->rng_state = (uint32_t)time(NULL) ^ (w->id * 0x9e3779b9) ^ getpid();
 
     return 0;
 }
@@ -538,47 +536,64 @@ static int init_xsk(LoadgenApp *app)
 /* ------------------------------------------------------------------ */
 static void setup_flow_steering(LoadgenApp *app)
 {
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd),
-             "ethtool -N %s flow-type udp4 src-port 53 action %u 2>&1",
-             app->ifname, app->queue_id);
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return;
-    char out[128] = {0};
-    if (fgets(out, sizeof(out), fp)) {
-        char *id_str = strstr(out, "rule with ID");
-        if (id_str) {
-            app->flow_rule_id = atoi(id_str + 13);
-            printf("Configured flow steering (DNS replies -> queue %u, rule ID %d)\n",
-                   app->queue_id, app->flow_rule_id);
+    if (app->num_clients == 1) {
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd),
+                 "ethtool -N %s flow-type udp4 src-port 53 action 0 2>&1",
+                 app->ifname);
+        FILE *fp = popen(cmd, "r");
+        if (!fp) return;
+        char out[128] = {0};
+        if (fgets(out, sizeof(out), fp)) {
+            char *id_str = strstr(out, "rule with ID");
+            if (id_str) {
+                app->flow_rule_id = atoi(id_str + 13);
+                printf("Configured flow steering (DNS replies -> queue 0, rule ID %d)\n",
+                       app->flow_rule_id);
+            }
         }
+        pclose(fp);
+    } else {
+        /* Multi-queue: enable receive-hashing for hardware RSS across all queues */
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "ethtool -X %s equal %d >/dev/null 2>&1", app->ifname, app->num_clients);
+        system(cmd);
+        snprintf(cmd, sizeof(cmd), "ethtool -K %s rxhash on >/dev/null 2>&1", app->ifname);
+        system(cmd);
+        printf("Configured multi-queue RSS: hardware distributes replies across %d queues\n",
+               app->num_clients);
     }
-    pclose(fp);
 }
 
 static void cleanup_flow_steering(LoadgenApp *app)
 {
-    if (app->flow_rule_id >= 0) {
+    if (app->num_clients == 1) {
+        if (app->flow_rule_id >= 0) {
+            char cmd[256];
+            snprintf(cmd, sizeof(cmd),
+                     "ethtool -U %s delete %d >/dev/null 2>&1",
+                     app->ifname, app->flow_rule_id);
+            system(cmd);
+            app->flow_rule_id = -1;
+        }
+    } else {
         char cmd[256];
-        snprintf(cmd, sizeof(cmd),
-                 "ethtool -U %s delete %d >/dev/null 2>&1",
-                 app->ifname, app->flow_rule_id);
+        snprintf(cmd, sizeof(cmd), "ethtool -X %s default >/dev/null 2>&1", app->ifname);
         system(cmd);
-        app->flow_rule_id = -1;
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* RX Thread (Consumes DNS Responses from AF_XDP)                     */
+/* Worker Threads                                                     */
 /* ------------------------------------------------------------------ */
 static void *rx_worker(void *arg)
 {
-    LoadgenApp *app = (LoadgenApp *)arg;
-    XskRing *rx = &app->xsk.rx;
-    XskRing *fill = &app->xsk.fill;
-    void *umem = app->xsk.umem_area;
-    int ts_offset = app->ts_offset;
-    struct pollfd pfd = { .fd = app->xsk.fd, .events = POLLIN };
+    XskWorker *w = (XskWorker *)arg;
+    LoadgenApp *app = w->app;
+    XskRing *rx = &w->xsk.rx;
+    XskRing *fill = &w->xsk.fill;
+    void *umem = w->xsk.umem_area;
+    struct pollfd pfd = { .fd = w->xsk.fd, .events = POLLIN };
 
     struct xdp_desc rxd[app->batch_size];
 
@@ -614,17 +629,15 @@ static void *rx_worker(void *arg)
                 struct udphdr *udp = (struct udphdr *)(pkt + 14 + (ip->ihl * 4));
                 DnsHdr *dns = (DnsHdr *)(udp + 1);
                 uint16_t rx_txid = ntohs(dns->txid);
-                uint64_t send_ns = g_tx_timestamps[rx_txid];
+                uint64_t send_ns = w->tx_timestamps[rx_txid];
                 if (send_ns > 0 && now > send_ns) {
                     uint64_t rtt_us = (now - send_ns) / 1000;
-                    if (rtt_us < 2000000ULL) { /* Sanity limit: < 2 seconds */
-                        pthread_mutex_lock(&app->lat_lock);
-                        lat_record(&app->lat, rtt_us);
-                        pthread_mutex_unlock(&app->lat_lock);
+                    if (rtt_us < 2000000ULL) {
+                        lat_record(&w->lat, rtt_us);
                     }
                 }
             }
-            __sync_fetch_and_add(&app->rx_received, 1);
+            w->rx_received++;
         }
 
         /* Recycle descriptors back to Fill Ring */
@@ -640,25 +653,24 @@ static void *rx_worker(void *arg)
     return NULL;
 }
 
-/* ------------------------------------------------------------------ */
-/* TX Thread — Ultra-fast AF_XDP Batch Sender                         */
-/* ------------------------------------------------------------------ */
-static void *tx_worker_xsk(void *arg)
+static void *tx_worker(void *arg)
 {
-    LoadgenApp *app = (LoadgenApp *)arg;
-    XskRing *tx   = &app->xsk.tx;
-    XskRing *comp = &app->xsk.comp;
-    void *umem    = app->xsk.umem_area;
+    XskWorker *w = (XskWorker *)arg;
+    LoadgenApp *app = w->app;
+    XskRing *tx   = &w->xsk.tx;
+    XskRing *comp = &w->xsk.comp;
+    void *umem    = w->xsk.umem_area;
     int pkt_len   = app->template_len;
     int ts_offset = app->ts_offset;
     int batch_sz  = app->batch_size;
 
-    uint32_t rng = (uint32_t)time(NULL) ^ getpid();
-
-    /* Rate limiting setup */
+    /* Per-worker rate limit */
+    uint64_t worker_rate = (app->num_clients > 0 && app->target_rate > 0)
+                         ? (app->target_rate / app->num_clients)
+                         : 0;
     uint64_t interval_ns = 0;
-    if (app->target_rate > 0) {
-        interval_ns = (1000000000ULL * batch_sz) / app->target_rate;
+    if (worker_rate > 0) {
+        interval_ns = (1000000000ULL * batch_sz) / worker_rate;
     }
     uint64_t next_send = get_time_ns();
 
@@ -667,7 +679,6 @@ static void *tx_worker_xsk(void *arg)
     uint64_t cur_frame = frame_start;
 
     while (app->running) {
-        /* Rate Limiting */
         if (interval_ns > 0) {
             uint64_t now = get_time_ns();
             if (now < next_send) {
@@ -687,15 +698,13 @@ static void *tx_worker_xsk(void *arg)
 
         uint32_t free_tx = tx->size - (t_prod - t_cons);
         if (free_tx < (uint32_t)batch_sz) {
-            /* Drain completion ring */
             uint32_t c_prod = *comp->producer;
             uint32_t c_cons = *comp->consumer;
             __sync_synchronize();
             if (c_prod != c_cons) {
                 *comp->consumer = c_prod;
             }
-            /* Trigger driver poll/wake */
-            sendto(app->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
+            sendto(w->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
             continue;
         }
 
@@ -711,14 +720,13 @@ static void *tx_worker_xsk(void *arg)
             uint8_t *pkt = (uint8_t *)umem + f_addr;
 
             /* Entropy */
-            uint32_t r = fast_rand32(&rng);
+            uint32_t r = fast_rand32(&w->rng_state);
             uint16_t sport_host = (uint16_t)((r & 0xBFFF) | 0x4000);
             uint16_t txid_host  = (uint16_t)(r >> 16);
 
             uint16_t new_sport = htons(sport_host);
             uint16_t new_txid  = htons(txid_host);
 
-            /* Pointers into packet: Eth(14) + IP(20) */
             struct udphdr *udp = (struct udphdr *)(pkt + 14 + 20);
             DnsHdr *dns = (DnsHdr *)(udp + 1);
 
@@ -737,11 +745,9 @@ static void *tx_worker_xsk(void *arg)
             }
 
             /* Record send timestamp indexed by host TxID */
-            g_tx_timestamps[txid_host] = send_ns;
-            /* Embed timestamp in payload as well */
+            w->tx_timestamps[txid_host] = send_ns;
             memcpy(pkt + ts_offset, &send_ns, 8);
 
-            /* Fill descriptor */
             uint32_t slot = (t_prod + i) & tx->mask;
             desc_ring[slot].addr = f_addr;
             desc_ring[slot].len  = pkt_len;
@@ -750,47 +756,9 @@ static void *tx_worker_xsk(void *arg)
         __sync_synchronize();
         *tx->producer = t_prod + batch_sz;
 
-        /* Wake up driver TX */
-        sendto(app->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
+        sendto(w->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
 
-        __sync_fetch_and_add(&app->tx_sent, batch_sz);
-    }
-    return NULL;
-}
-
-/* ------------------------------------------------------------------ */
-/* TX Thread — Kernel BPF Test Run Mode (Alternative)                 */
-/* ------------------------------------------------------------------ */
-static void *tx_worker_bpf_test(void *arg)
-{
-    LoadgenApp *app = (LoadgenApp *)arg;
-    uint8_t pkt_buf[512];
-    uint8_t out_buf[512];
-    int pkt_len = app->template_len;
-    memcpy(pkt_buf, app->template_buf, pkt_len);
-
-    uint32_t repeat = app->repeat;
-
-    while (app->running) {
-        uint64_t send_ns = get_time_ns();
-        memcpy(pkt_buf + app->ts_offset, &send_ns, 8);
-
-        LIBBPF_OPTS(bpf_test_run_opts, opts,
-            .data_in       = pkt_buf,
-            .data_size_in  = pkt_len,
-            .data_out      = out_buf,
-            .data_size_out = sizeof(out_buf),
-            .repeat        = repeat,
-        );
-
-        int ret = bpf_prog_test_run_opts(app->prog_mut_fd, &opts);
-        if (ret < 0) {
-            if (errno == EINTR) continue;
-            perror("bpf_prog_test_run_opts");
-            break;
-        }
-
-        __sync_fetch_and_add(&app->tx_sent, repeat);
+        w->tx_sent += batch_sz;
     }
     return NULL;
 }
@@ -809,8 +777,12 @@ static void *stats_worker(void *arg)
         if (!app->running) break;
         sec++;
 
-        uint64_t tx = app->tx_sent;
-        uint64_t rx = app->rx_received;
+        uint64_t tx = 0, rx = 0;
+        for (int i = 0; i < app->num_clients; i++) {
+            tx += app->workers[i].tx_sent;
+            rx += app->workers[i].rx_received;
+        }
+
         uint64_t delta_tx = tx - last_tx;
         uint64_t delta_rx = rx - last_rx;
         last_tx = tx;
@@ -819,10 +791,20 @@ static void *stats_worker(void *arg)
         uint64_t lost = (tx > rx) ? (tx - rx) : 0;
         double loss_pct = (tx > 0) ? ((double)lost / tx * 100.0) : 0.0;
 
+        /* Merge worker latency histograms */
         LatencyHist snap;
-        pthread_mutex_lock(&app->lat_lock);
-        snap = app->lat;
-        pthread_mutex_unlock(&app->lat_lock);
+        lat_init(&snap);
+        for (int i = 0; i < app->num_clients; i++) {
+            for (int b = 0; b < LAT_BUCKETS; b++) {
+                snap.counts[b] += app->workers[i].lat.counts[b];
+            }
+            snap.total += app->workers[i].lat.total;
+            snap.sum_us += app->workers[i].lat.sum_us;
+            if (app->workers[i].lat.min_us < snap.min_us)
+                snap.min_us = app->workers[i].lat.min_us;
+            if (app->workers[i].lat.max_us > snap.max_us)
+                snap.max_us = app->workers[i].lat.max_us;
+        }
 
         double mean_ms  = lat_mean(&snap);
         double stdev_ms = lat_stdev(&snap);
@@ -853,16 +835,29 @@ static void *stats_worker(void *arg)
 /* ------------------------------------------------------------------ */
 static void print_final_dnsperf_summary(LoadgenApp *app, double duration)
 {
-    uint64_t tx = app->tx_sent;
-    uint64_t rx = app->rx_received;
+    uint64_t tx = 0, rx = 0;
+    for (int i = 0; i < app->num_clients; i++) {
+        tx += app->workers[i].tx_sent;
+        rx += app->workers[i].rx_received;
+    }
+
     uint64_t lost = (tx > rx) ? (tx - rx) : 0;
     double loss_pct = (tx > 0) ? ((double)lost / tx * 100.0) : 0.0;
     double qps = (duration > 0) ? ((double)rx / duration) : 0.0;
 
     LatencyHist snap;
-    pthread_mutex_lock(&app->lat_lock);
-    snap = app->lat;
-    pthread_mutex_unlock(&app->lat_lock);
+    lat_init(&snap);
+    for (int i = 0; i < app->num_clients; i++) {
+        for (int b = 0; b < LAT_BUCKETS; b++) {
+            snap.counts[b] += app->workers[i].lat.counts[b];
+        }
+        snap.total += app->workers[i].lat.total;
+        snap.sum_us += app->workers[i].lat.sum_us;
+        if (app->workers[i].lat.min_us < snap.min_us)
+            snap.min_us = app->workers[i].lat.min_us;
+        if (app->workers[i].lat.max_us > snap.max_us)
+            snap.max_us = app->workers[i].lat.max_us;
+    }
 
     printf("\n");
     printf("Statistics:\n\n");
@@ -898,7 +893,7 @@ static int resolve_dst_mac(const char *ifname, const char *server_ip, uint8_t ds
     FILE *f = popen(cmd, "r");
     if (!f) return -1;
     char line[256] = {0};
-    fgets(line, sizeof(line), f);
+    if (!fgets(line, sizeof(line), f)) { pclose(f); return -1; }
     pclose(f);
 
     char *ll = strstr(line, "lladdr");
@@ -951,15 +946,14 @@ static void print_usage(const char *prog)
 {
     printf("Uso: %s [opções]\n\n", prog);
     printf("Opções principais:\n");
+    printf("  -c, --clients   <num>     Número de clientes / threads worker (padrão: %d)\n", DEFAULT_CLIENTS);
     printf("  -i, --interface <iface>   Interface de rede cliente (padrão: %s)\n", DEFAULT_IFACE);
     printf("  -s, --server    <ip>      IP do servidor DNS alvo (padrão: %s)\n", DEFAULT_SERVER_IP);
     printf("  -d, --duration  <seg>     Duração do teste em segundos (padrão: %d)\n", DEFAULT_DURATION);
-    printf("  -r, --rate      <qps>     Taxa alvo em QPS (0 = ilimitado, padrão: %d)\n", DEFAULT_RATE);
+    printf("  -r, --rate      <qps>     Taxa alvo total em QPS (0 = ilimitado, padrão: %d)\n", DEFAULT_RATE);
     printf("  -q, --domain    <nome>    Nome de domínio a consultar (padrão: %s)\n", DEFAULT_DOMAIN);
-    printf("  -b, --batch     <num>     Tamanho do lote de envio/recepção (padrão: %d)\n", DEFAULT_BATCH);
-    printf("  -Q, --queue     <id>      Fila NIC para AF_XDP (padrão: 0)\n");
+    printf("  -b, --batch     <num>     Tamanho do lote por envio/recepção (padrão: %d)\n", DEFAULT_BATCH);
     printf("  -m, --dst-mac   <mac>     MAC de destino (auto-detectado via ARP se omitido)\n");
-    printf("  --bpf-test                Usar modo bpf_prog_test_run_opts em vez de AF_XDP TX\n");
     printf("  -h, --help                Exibe este menu de ajuda\n");
 }
 
@@ -973,72 +967,71 @@ int main(int argc, char *argv[])
     g_app.flow_rule_id  = -1;
     g_app.duration_s    = DEFAULT_DURATION;
     g_app.target_rate   = DEFAULT_RATE;
-    g_app.repeat        = DEFAULT_REPEAT;
     g_app.batch_size    = DEFAULT_BATCH;
-    g_app.queue_id      = 0;
+    g_app.num_clients   = DEFAULT_CLIENTS;
     strncpy(g_app.ifname,    DEFAULT_IFACE,     IFNAMSIZ - 1);
     strncpy(g_app.server_ip, DEFAULT_SERVER_IP, 63);
     strncpy(g_app.domain,    DEFAULT_DOMAIN,    255);
 
-    pthread_mutex_init(&g_app.lat_lock, NULL);
-    lat_init(&g_app.lat);
-
     char custom_dst_mac[64] = "";
 
     static struct option long_opts[] = {
+        {"clients",   required_argument, 0, 'c'},
         {"interface", required_argument, 0, 'i'},
         {"server",    required_argument, 0, 's'},
         {"duration",  required_argument, 0, 'd'},
         {"rate",      required_argument, 0, 'r'},
         {"domain",    required_argument, 0, 'q'},
         {"batch",     required_argument, 0, 'b'},
-        {"repeat",    required_argument, 0, 'n'},
-        {"queue",     required_argument, 0, 'Q'},
         {"dst-mac",   required_argument, 0, 'm'},
-        {"bpf-test",  no_argument,       0, 1000},
         {"help",      no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "i:s:d:r:q:b:n:Q:m:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:b:m:h", long_opts, NULL)) != -1) {
         switch (opt) {
+        case 'c': g_app.num_clients = atoi(optarg); break;
         case 'i': strncpy(g_app.ifname, optarg, IFNAMSIZ - 1); break;
         case 's': strncpy(g_app.server_ip, optarg, 63); break;
         case 'd': g_app.duration_s = atoi(optarg); break;
         case 'r': g_app.target_rate = (uint64_t)atoll(optarg); break;
         case 'q': strncpy(g_app.domain, optarg, 255); break;
         case 'b': g_app.batch_size = atoi(optarg); break;
-        case 'n': g_app.repeat = (uint32_t)atoi(optarg); break;
-        case 'Q': g_app.queue_id = (uint32_t)atoi(optarg); break;
         case 'm': strncpy(custom_dst_mac, optarg, 63); break;
-        case 1000: g_app.mode_bpf_test = true; break;
         case 'h': print_usage(argv[0]); return 0;
         default:  print_usage(argv[0]); return 1;
         }
     }
 
+    if (g_app.num_clients < 1) g_app.num_clients = 1;
+    if (g_app.num_clients > MAX_WORKERS) g_app.num_clients = MAX_WORKERS;
+
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
 
     printf("=================================================================\n");
-    printf("   XDNSPERF: High-Performance DNS Load Generator         \n");
+    printf("   XDNSPERF: Multi-Core High-Performance DNS Load Generator     \n");
     printf("=================================================================\n");
     printf("Interface:  %s\n", g_app.ifname);
     printf("Alvo:       %s:53\n", g_app.server_ip);
     printf("Domínio:    %s (Tipo A)\n", g_app.domain);
     printf("Duração:    %d s\n", g_app.duration_s);
-    printf("Modo TX:    %s\n", g_app.mode_bpf_test ? "bpf_prog_test_run" : "AF_XDP Line-Rate TX");
+    printf("Clientes:   %d workers (threads concorrentes)\n", g_app.num_clients);
     if (g_app.target_rate == 0)
         printf("Taxa Alvo:  Ilimitada (Line Rate)\n");
     else
-        printf("Taxa Alvo:  %lu QPS\n", g_app.target_rate);
+        printf("Taxa Alvo:  %lu QPS (%lu QPS por worker)\n",
+               g_app.target_rate, g_app.target_rate / g_app.num_clients);
 
     g_app.ifindex = if_nametoindex(g_app.ifname);
     if (!g_app.ifindex) {
         fprintf(stderr, "Erro: interface '%s' não encontrada.\n", g_app.ifname);
         return 1;
     }
+
+    struct rlimit rlim = { RLIM_INFINITY, RLIM_INFINITY };
+    setrlimit(RLIMIT_MEMLOCK, &rlim);
 
     /* Resolve IPs & MACs */
     if (get_interface_mac(g_app.ifname, g_app.src_mac) < 0) {
@@ -1090,9 +1083,7 @@ int main(int argc, char *argv[])
     }
 
     g_app.prog_recv_fd = bpf_program__fd(g_app.skel->progs.dns_receiver);
-    g_app.prog_mut_fd  = bpf_program__fd(g_app.skel->progs.dns_mutator);
     g_app.xsk_map_fd   = bpf_map__fd(g_app.skel->maps.xsk_map);
-    g_app.stats_map_fd = bpf_map__fd(g_app.skel->maps.stats_map);
 
     /* Attach dns_receiver to physical NIC ingress */
     g_app.attach_flags = XDP_FLAGS_SKB_MODE;
@@ -1107,26 +1098,34 @@ int main(int argc, char *argv[])
     printf("eBPF XDP dns_receiver anexado com sucesso a %s (ifindex=%d).\n",
            g_app.ifname, g_app.ifindex);
 
-    /* Setup AF_XDP socket */
-    printf("Inicializando anel AF_XDP (fila %u)...\n", g_app.queue_id);
-    if (init_xsk(&g_app) < 0) {
-        fprintf(stderr, "Falha na inicialização do AF_XDP.\n");
-        bpf_xdp_attach(g_app.ifindex, -1, g_app.attach_flags, NULL);
-        loadgen_bpf__destroy(g_app.skel);
-        return 1;
-    }
-    printf("AF_XDP socket e UMEM prontos.\n");
+    /* Initialize workers */
+    printf("Inicializando %d workers AF_XDP...\n", g_app.num_clients);
+    for (int i = 0; i < g_app.num_clients; i++) {
+        XskWorker *w = &g_app.workers[i];
+        w->id = i;
+        w->queue_id = i; /* 1:1 mapping with hardware RSS queues */
+        w->app = &g_app;
 
-    /* Setup flow steering for DNS answers */
+        if (init_xsk_worker(w) < 0) {
+            fprintf(stderr, "Falha ao inicializar worker %d (fila %d)\n", i, w->queue_id);
+            bpf_xdp_attach(g_app.ifindex, -1, g_app.attach_flags, NULL);
+            loadgen_bpf__destroy(g_app.skel);
+            return 1;
+        }
+    }
+    printf("Todos os %d workers AF_XDP foram inicializados com sucesso.\n", g_app.num_clients);
+
+    /* Setup flow steering / RSS */
     setup_flow_steering(&g_app);
 
-    /* Launch Threads */
-    pthread_t th_rx, th_tx, th_stats;
-    pthread_create(&th_rx, NULL, rx_worker, &g_app);
-    if (g_app.mode_bpf_test)
-        pthread_create(&th_tx, NULL, tx_worker_bpf_test, &g_app);
-    else
-        pthread_create(&th_tx, NULL, tx_worker_xsk, &g_app);
+    /* Launch Worker Threads */
+    for (int i = 0; i < g_app.num_clients; i++) {
+        XskWorker *w = &g_app.workers[i];
+        pthread_create(&w->rx_tid, NULL, rx_worker, w);
+        pthread_create(&w->tx_tid, NULL, tx_worker, w);
+    }
+
+    pthread_t th_stats;
     pthread_create(&th_stats, NULL, stats_worker, &g_app);
 
     printf("\nIniciando geração de carga...\n\n");
@@ -1144,9 +1143,11 @@ int main(int argc, char *argv[])
     double elapsed = (t_end.tv_sec - t_start.tv_sec) +
                      (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
 
-    /* Await threads */
-    pthread_join(th_tx, NULL);
-    pthread_join(th_rx, NULL);
+    /* Await worker threads */
+    for (int i = 0; i < g_app.num_clients; i++) {
+        pthread_join(g_app.workers[i].tx_tid, NULL);
+        pthread_join(g_app.workers[i].rx_tid, NULL);
+    }
     pthread_join(th_stats, NULL);
 
     /* Final Output */
@@ -1155,10 +1156,13 @@ int main(int argc, char *argv[])
     /* Cleanup */
     cleanup_flow_steering(&g_app);
     bpf_xdp_attach(g_app.ifindex, -1, g_app.attach_flags, NULL);
-    close(g_app.xsk.fd);
-    munmap(g_app.xsk.umem_area, g_app.xsk.umem_size);
+
+    for (int i = 0; i < g_app.num_clients; i++) {
+        close(g_app.workers[i].xsk.fd);
+        munmap(g_app.workers[i].xsk.umem_area, g_app.workers[i].xsk.umem_size);
+    }
+
     loadgen_bpf__destroy(g_app.skel);
-    pthread_mutex_destroy(&g_app.lat_lock);
 
     printf("Teste concluído.\n");
     return 0;
