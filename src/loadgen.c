@@ -86,7 +86,7 @@
 /* ------------------------------------------------------------------ */
 /* High-Resolution Latency Histogram                                  */
 /* ------------------------------------------------------------------ */
-#define LAT_BUCKETS           200000      /* 0 to 200,000 µs (0.001 ms res)*/
+#define LAT_BUCKETS           5000000     /* 0 to 5,000,000 µs (1 µs res, 5.0s max, dnsperf -t 5 equiv) */
 
 typedef struct {
     uint64_t counts[LAT_BUCKETS];
@@ -694,7 +694,7 @@ static void *rx_worker(void *arg)
                 uint64_t send_ns = w->tx_timestamps[rx_txid];
                 if (send_ns > 0 && now > send_ns) {
                     uint64_t rtt_us = (now - send_ns) / 1000;
-                    if (rtt_us < 2000000ULL) {
+                    if (rtt_us < 5000000ULL) { /* dnsperf -t 5s limit */
                         lat_record(&w->lat, rtt_us);
                     }
                     w->tx_timestamps[rx_txid] = 0;
@@ -915,8 +915,8 @@ static void *stats_worker(void *arg)
         uint64_t lost = (tx > rx) ? (tx - rx) : 0;
         double loss_pct = (tx > 0) ? ((double)lost / tx * 100.0) : 0.0;
 
-        /* Merge worker latency histograms */
-        LatencyHist snap;
+        /* Merge worker latency histograms (static to avoid stack overflow with 40MB) */
+        static LatencyHist snap;
         lat_init(&snap);
         for (int i = 0; i < app->num_clients; i++) {
             for (int b = 0; b < LAT_BUCKETS; b++) {
@@ -969,7 +969,7 @@ static void print_final_dnsperf_summary(LoadgenApp *app, double duration)
     double loss_pct = (tx > 0) ? ((double)lost / tx * 100.0) : 0.0;
     double qps = (duration > 0) ? ((double)rx / duration) : 0.0;
 
-    LatencyHist snap;
+    static LatencyHist snap;
     lat_init(&snap);
     for (int i = 0; i < app->num_clients; i++) {
         for (int b = 0; b < LAT_BUCKETS; b++) {
