@@ -297,6 +297,13 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
 /* ------------------------------------------------------------------ */
 struct LoadgenApp;
 
+#define MAX_WINDOW_TRACK      8192
+
+typedef struct {
+    uint16_t txid;
+    uint64_t send_ns;
+} PendingQuery;
+
 /* ------------------------------------------------------------------ */
 /* Per-Client / Worker Structure                                      */
 /* ------------------------------------------------------------------ */
@@ -314,6 +321,12 @@ typedef struct {
     /* Per-worker atomic counters */
     volatile uint64_t  tx_sent;
     volatile uint64_t  rx_received;
+    volatile uint64_t  timeouts;
+
+    /* Closed-loop in-flight tracking FIFO */
+    PendingQuery       pending_ring[MAX_WINDOW_TRACK];
+    uint32_t           pending_head;
+    uint32_t           pending_tail;
 
     /* Worker threads */
     pthread_t          tx_tid;
@@ -345,6 +358,11 @@ typedef struct LoadgenApp {
     int                batch_size;
     int                num_clients;
     bool               csv_output;
+
+    /* Closed-Loop Options */
+    bool               closed_loop;
+    int                window_size;
+    int                timeout_ms;
 
     uint8_t            src_mac[6];
     uint8_t            dst_mac[6];
@@ -679,6 +697,7 @@ static void *rx_worker(void *arg)
                     if (rtt_us < 2000000ULL) {
                         lat_record(&w->lat, rtt_us);
                     }
+                    w->tx_timestamps[rx_txid] = 0;
                 }
             }
             w->rx_received++;
@@ -704,34 +723,87 @@ static void *tx_worker(void *arg)
     XskRing *tx   = &w->xsk.tx;
     XskRing *comp = &w->xsk.comp;
     void *umem    = w->xsk.umem_area;
-    /* Packet length & ts_offset resolved per-frame */
     int batch_sz  = app->batch_size;
 
-    /* Per-worker rate limit */
+    /* Per-worker rate limit (Open-Loop only) */
     uint64_t worker_rate = (app->num_clients > 0 && app->target_rate > 0)
                          ? (app->target_rate / app->num_clients)
                          : 0;
     uint64_t interval_ns = 0;
-    if (worker_rate > 0) {
+    if (!app->closed_loop && worker_rate > 0) {
         interval_ns = (1000000000ULL * batch_sz) / worker_rate;
     }
     uint64_t next_send = get_time_ns();
+
+    /* Closed-Loop settings */
+    int worker_window = 1;
+    if (app->closed_loop) {
+        worker_window = app->window_size / app->num_clients;
+        if (worker_window < 1) worker_window = 1;
+        if (worker_window > MAX_WINDOW_TRACK) worker_window = MAX_WINDOW_TRACK;
+    }
+    uint64_t timeout_ns = (uint64_t)app->timeout_ms * 1000000ULL;
 
     uint64_t frame_start = RX_FRAMES_COUNT;
     uint64_t frame_count = TX_FRAMES_COUNT;
     uint64_t cur_frame = frame_start;
 
     while (app->running) {
-        if (interval_ns > 0) {
-            uint64_t now = get_time_ns();
-            if (now < next_send) {
-                struct timespec ts = {
-                    .tv_sec = 0,
-                    .tv_nsec = (long)(next_send - now)
-                };
-                nanosleep(&ts, NULL);
+        int to_send = batch_sz;
+
+        if (app->closed_loop) {
+            uint64_t now_check = get_time_ns();
+
+            /* 1. Advance tail past already-received or timed-out queries */
+            while (w->pending_tail != w->pending_head) {
+                uint32_t t_idx = w->pending_tail & (MAX_WINDOW_TRACK - 1);
+                uint16_t tid = w->pending_ring[t_idx].txid;
+                if (w->tx_timestamps[tid] == 0) {
+                    /* Reply received in rx_worker */
+                    w->pending_tail++;
+                    continue;
+                }
+                if (now_check > w->pending_ring[t_idx].send_ns &&
+                    (now_check - w->pending_ring[t_idx].send_ns) >= timeout_ns) {
+                    /* Timed out */
+                    w->tx_timestamps[tid] = 0;
+                    w->timeouts++;
+                    w->pending_tail++;
+                    continue;
+                }
+                /* Oldest in-flight query is still pending */
+                break;
             }
-            next_send += interval_ns;
+
+            uint32_t in_flight = w->pending_head - w->pending_tail;
+            if (in_flight >= (uint32_t)worker_window) {
+                /* Window full: reap completion ring and nap briefly */
+                uint32_t c_prod = *comp->producer;
+                uint32_t c_cons = *comp->consumer;
+                __sync_synchronize();
+                if (c_prod != c_cons) {
+                    *comp->consumer = c_prod;
+                }
+                sendto(w->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
+                struct timespec nap = { .tv_sec = 0, .tv_nsec = 2000 }; /* 2 us */
+                nanosleep(&nap, NULL);
+                continue;
+            }
+
+            uint32_t allowed = (uint32_t)worker_window - in_flight;
+            if ((uint32_t)to_send > allowed) to_send = (int)allowed;
+        } else {
+            if (interval_ns > 0) {
+                uint64_t now = get_time_ns();
+                if (now < next_send) {
+                    struct timespec ts = {
+                        .tv_sec = 0,
+                        .tv_nsec = (long)(next_send - now)
+                    };
+                    nanosleep(&ts, NULL);
+                }
+                next_send += interval_ns;
+            }
         }
 
         /* Check TX ring capacity */
@@ -740,7 +812,7 @@ static void *tx_worker(void *arg)
         __sync_synchronize();
 
         uint32_t free_tx = tx->size - (t_prod - t_cons);
-        if (free_tx < (uint32_t)batch_sz) {
+        if (free_tx < (uint32_t)to_send) {
             uint32_t c_prod = *comp->producer;
             uint32_t c_cons = *comp->consumer;
             __sync_synchronize();
@@ -754,7 +826,7 @@ static void *tx_worker(void *arg)
         uint64_t send_ns = get_time_ns();
         struct xdp_desc *desc_ring = (struct xdp_desc *)tx->ring;
 
-        for (int i = 0; i < batch_sz; i++) {
+        for (int i = 0; i < to_send; i++) {
             uint64_t f_addr = cur_frame * FRAME_SIZE;
             cur_frame++;
             if (cur_frame >= frame_start + frame_count)
@@ -793,17 +865,24 @@ static void *tx_worker(void *arg)
             int cur_pkt_len = w->frame_lens[cur_frame];
             memcpy(pkt + cur_ts_off, &send_ns, 8);
 
+            if (app->closed_loop) {
+                uint32_t h_idx = w->pending_head & (MAX_WINDOW_TRACK - 1);
+                w->pending_ring[h_idx].txid = txid_host;
+                w->pending_ring[h_idx].send_ns = send_ns;
+                w->pending_head++;
+            }
+
             uint32_t slot = (t_prod + i) & tx->mask;
             desc_ring[slot].addr = f_addr;
             desc_ring[slot].len  = cur_pkt_len;
         }
 
         __sync_synchronize();
-        *tx->producer = t_prod + batch_sz;
+        *tx->producer = t_prod + to_send;
 
         sendto(w->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
 
-        w->tx_sent += batch_sz;
+        w->tx_sent += to_send;
     }
     return NULL;
 }
@@ -904,6 +983,7 @@ static void print_final_dnsperf_summary(LoadgenApp *app, double duration)
             snap.max_us = app->workers[i].lat.max_us;
     }
 
+    uint64_t target_val = app->closed_loop ? (uint64_t)app->window_size : app->target_rate;
     if (app->csv_output) {
         printf("CSV:%lu,%lu,%.0f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%lu,%lu\n",
                tx, rx, qps,
@@ -919,11 +999,15 @@ static void print_final_dnsperf_summary(LoadgenApp *app, double duration)
                lat_stdev(&snap),
                loss_pct,
                lost,
-               app->target_rate);
+               target_val);
         return;
     }
     printf("\n");
     printf("Statistics:\n\n");
+    if (app->closed_loop)
+        printf("  Operating Mode:       Closed-Loop (Window W=%d, Timeout=%d ms)\n", app->window_size, app->timeout_ms);
+    else
+        printf("  Operating Mode:       Open-Loop\n");
     printf("  Queries sent:         %lu\n", tx);
     printf("  Queries completed:    %lu (%.2f%%)\n", rx, (tx > 0) ? ((double)rx / tx * 100.0) : 0.0);
     printf("  Queries lost:         %lu (%.2f%%)\n", lost, loss_pct);
@@ -1014,6 +1098,8 @@ static void print_usage(const char *prog)
     printf("  -s, --server    <ip>      IP do servidor DNS alvo (padrão: %s)\n", DEFAULT_SERVER_IP);
     printf("  -d, --duration  <seg>     Duração do teste em segundos (padrão: %d)\n", DEFAULT_DURATION);
     printf("  -r, --rate      <qps>     Taxa alvo total em QPS (0 = ilimitado, padrão: %d)\n", DEFAULT_RATE);
+    printf("  -W, --window    <num>     Modo Closed-Loop: janela de queries in-flight (desativa rate fixo)\n");
+    printf("      --timeout   <ms>      Timeout para query in-flight no closed-loop (padrão: 500 ms)\n");
     printf("  -q, --domain    <nome>    Nome de domínio a consultar (padrão: %s)\n", DEFAULT_DOMAIN);
     printf("  -f, --file      <arquivo> Arquivo de queries DNS (formato dnsperf)\n");
     printf("  -b, --batch     <num>     Tamanho do lote por envio/recepção (padrão: %d)\n", DEFAULT_BATCH);
@@ -1033,6 +1119,7 @@ int main(int argc, char *argv[])
     g_app.target_rate   = DEFAULT_RATE;
     g_app.batch_size    = DEFAULT_BATCH;
     g_app.num_clients   = DEFAULT_CLIENTS;
+    g_app.timeout_ms    = 500;
     strncpy(g_app.ifname,    DEFAULT_IFACE,     IFNAMSIZ - 1);
     strncpy(g_app.server_ip, DEFAULT_SERVER_IP, 63);
     strncpy(g_app.domain,    DEFAULT_DOMAIN,    255);
@@ -1040,22 +1127,25 @@ int main(int argc, char *argv[])
     char custom_dst_mac[64] = "";
 
     static struct option long_opts[] = {
-        {"clients",   required_argument, 0, 'c'},
-        {"interface", required_argument, 0, 'i'},
-        {"server",    required_argument, 0, 's'},
-        {"duration",  required_argument, 0, 'd'},
-        {"rate",      required_argument, 0, 'r'},
-        {"domain",    required_argument, 0, 'q'},
-        {"file",      required_argument, 0, 'f'},
-        {"batch",     required_argument, 0, 'b'},
-        {"csv",       no_argument,       0, 1001},
-        {"dst-mac",   required_argument, 0, 'm'},
-        {"help",      no_argument,       0, 'h'},
+        {"clients",     required_argument, 0, 'c'},
+        {"interface",   required_argument, 0, 'i'},
+        {"server",      required_argument, 0, 's'},
+        {"duration",    required_argument, 0, 'd'},
+        {"rate",        required_argument, 0, 'r'},
+        {"domain",      required_argument, 0, 'q'},
+        {"file",        required_argument, 0, 'f'},
+        {"batch",       required_argument, 0, 'b'},
+        {"csv",         no_argument,       0, 1001},
+        {"dst-mac",     required_argument, 0, 'm'},
+        {"window",      required_argument, 0, 'W'},
+        {"closed-loop", required_argument, 0, 'W'},
+        {"timeout",     required_argument, 0, 1002},
+        {"help",        no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:f:b:m:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:f:b:m:W:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c': g_app.num_clients = atoi(optarg); break;
         case 'i': strncpy(g_app.ifname, optarg, IFNAMSIZ - 1); break;
@@ -1067,6 +1157,13 @@ int main(int argc, char *argv[])
         case 'b': g_app.batch_size = atoi(optarg); break;
         case 1001: g_app.csv_output = true; break;
         case 'm': strncpy(custom_dst_mac, optarg, 63); break;
+        case 'W':
+            g_app.closed_loop = true;
+            g_app.window_size = atoi(optarg);
+            break;
+        case 1002:
+            g_app.timeout_ms = atoi(optarg);
+            break;
         case 'h': print_usage(argv[0]); return 0;
         default:  print_usage(argv[0]); return 1;
         }
@@ -1086,11 +1183,17 @@ int main(int argc, char *argv[])
     printf("Domínio:    %s (Tipo A)\n", g_app.domain);
     printf("Duração:    %d s\n", g_app.duration_s);
     printf("Clientes:   %d workers (threads concorrentes)\n", g_app.num_clients);
-    if (g_app.target_rate == 0)
-        printf("Taxa Alvo:  Ilimitada (Line Rate)\n");
-    else
-        printf("Taxa Alvo:  %lu QPS (%lu QPS por worker)\n",
-               g_app.target_rate, g_app.target_rate / g_app.num_clients);
+    if (g_app.closed_loop) {
+        printf("Modo:       CLOSED-LOOP (Janela Total W=%d, %d por worker, Timeout=%d ms)\n",
+               g_app.window_size, g_app.window_size / g_app.num_clients, g_app.timeout_ms);
+    } else {
+        printf("Modo:       OPEN-LOOP\n");
+        if (g_app.target_rate == 0)
+            printf("Taxa Alvo:  Ilimitada (Line Rate)\n");
+        else
+            printf("Taxa Alvo:  %lu QPS (%lu QPS por worker)\n",
+                   g_app.target_rate, g_app.target_rate / g_app.num_clients);
+    }
 
     g_app.ifindex = if_nametoindex(g_app.ifname);
     if (!g_app.ifindex) {
