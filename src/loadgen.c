@@ -257,10 +257,26 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
     *p++ = 0; *p++ = 1; /* Type A */
     *p++ = 0; *p++ = 1; /* Class IN */
 
-    int ts_off = p - buf;
-    if (out_ts_offset) *out_ts_offset = ts_off;
-    memset(p, 0, 8);
-    p += 8;
+    /* EDNS0 OPT Resource Record (RFC 6891 + RFC 7873 Option 10 Cookie) */
+    /* Matches dnspyre / dnsperf: --ednsopt=10:11223344556677889900aabb */
+    /* Provides 27 payload bytes allowing Netronome SmartNIC in-place tail shrinkage */
+    *p++ = 0;              /* Root name (0x00) */
+    *p++ = 0; *p++ = 41;   /* Type: OPT (41 = 0x0029) */
+    *p++ = 0x10; *p++ = 0; /* UDP payload size: 4096 (0x1000) */
+    *p++ = 0;              /* Extended RCODE: 0 */
+    *p++ = 0;              /* EDNS version: 0 */
+    *p++ = 0; *p++ = 0;    /* Z flags: 0 */
+    *p++ = 0; *p++ = 16;   /* RDLENGTH: 16 (4B option header + 12B cookie) */
+    *p++ = 0; *p++ = 10;   /* Option Code: 10 (DNS Cookie) */
+    *p++ = 0; *p++ = 12;   /* Option Length: 12 bytes */
+    /* 12 bytes cookie: 11223344556677889900aabb */
+    static const uint8_t cookie[12] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb
+    };
+    memcpy(p, cookie, 12);
+    p += 12;
+
+    if (out_ts_offset) *out_ts_offset = 0;
 
     int dns_len = p - (uint8_t *)dns;
     int udp_len = sizeof(struct udphdr) + dns_len;
@@ -270,6 +286,7 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
     dns->txid    = htons(0x1337);
     dns->flags   = htons(0x0100);
     dns->qdcount = htons(1);
+    dns->arcount = htons(1);
 
     udp->source = htons(src_port);
     udp->dest   = htons(DNS_PORT);
@@ -863,7 +880,9 @@ static void *tx_worker(void *arg)
             w->tx_timestamps[txid_host] = send_ns;
             int cur_ts_off = w->ts_offsets[cur_frame];
             int cur_pkt_len = w->frame_lens[cur_frame];
-            memcpy(pkt + cur_ts_off, &send_ns, 8);
+            if (cur_ts_off > 0) {
+                memcpy(pkt + cur_ts_off, &send_ns, 8);
+            }
 
             if (app->closed_loop) {
                 uint32_t h_idx = w->pending_head & (MAX_WINDOW_TRACK - 1);
