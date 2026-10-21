@@ -35,6 +35,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <netinet/if_ether.h>
@@ -351,6 +352,7 @@ typedef struct {
 
     /* Per-worker PRNG state */
     uint32_t           rng_state;
+    uint16_t           tx_seq;
 
     /* Per-worker TxID timestamp tracking table (65536 entries = 512KB) */
     uint64_t           tx_timestamps[65536];
@@ -375,6 +377,7 @@ typedef struct LoadgenApp {
     int                batch_size;
     int                num_clients;
     bool               csv_output;
+    bool               busy_wait;
 
     /* Closed-Loop Options */
     bool               closed_loop;
@@ -676,6 +679,8 @@ static void *rx_worker(void *arg)
 
     struct xdp_desc rxd[app->batch_size];
 
+    prctl(PR_SET_TIMERSLACK, 1);
+
     while (app->running) {
         uint32_t cons = *rx->consumer;
         uint32_t prod = *rx->producer;
@@ -683,7 +688,13 @@ static void *rx_worker(void *arg)
 
         uint32_t count = prod - cons;
         if (count == 0) {
-            poll(&pfd, 1, 1);
+            if (app->busy_wait) {
+                #if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+                #endif
+            } else {
+                poll(&pfd, 1, 1);
+            }
             continue;
         }
 
@@ -696,8 +707,6 @@ static void *rx_worker(void *arg)
         __sync_synchronize();
         *rx->consumer = cons + count;
 
-        uint64_t now = get_time_ns();
-
         /* Process packets */
         for (uint32_t i = 0; i < count; i++) {
             uint8_t *pkt = (uint8_t *)umem + rxd[i].addr;
@@ -709,10 +718,13 @@ static void *rx_worker(void *arg)
                 DnsHdr *dns = (DnsHdr *)(udp + 1);
                 uint16_t rx_txid = ntohs(dns->txid);
                 uint64_t send_ns = w->tx_timestamps[rx_txid];
-                if (send_ns > 0 && now > send_ns) {
-                    uint64_t rtt_us = (now - send_ns) / 1000;
-                    if (rtt_us < 5000000ULL) { /* dnsperf -t 5s limit */
-                        lat_record(&w->lat, rtt_us);
+                if (send_ns > 0) {
+                    uint64_t now_pkt = get_time_ns();
+                    if (now_pkt > send_ns) {
+                        uint64_t rtt_us = (now_pkt - send_ns) / 1000;
+                        if (rtt_us < 5000000ULL) { /* dnsperf -t 5s limit */
+                            lat_record(&w->lat, rtt_us);
+                        }
                     }
                     w->tx_timestamps[rx_txid] = 0;
                 }
@@ -741,6 +753,8 @@ static void *tx_worker(void *arg)
     XskRing *comp = &w->xsk.comp;
     void *umem    = w->xsk.umem_area;
     int batch_sz  = app->batch_size;
+
+    prctl(PR_SET_TIMERSLACK, 1);
 
     /* Per-worker rate limit (Open-Loop only) */
     uint64_t worker_rate = (app->num_clients > 0 && app->target_rate > 0)
@@ -811,13 +825,21 @@ static void *tx_worker(void *arg)
             if ((uint32_t)to_send > allowed) to_send = (int)allowed;
         } else {
             if (interval_ns > 0) {
-                uint64_t now = get_time_ns();
-                if (now < next_send) {
-                    struct timespec ts = {
-                        .tv_sec = 0,
-                        .tv_nsec = (long)(next_send - now)
-                    };
-                    nanosleep(&ts, NULL);
+                if (app->busy_wait) {
+                    while (get_time_ns() < next_send) {
+                        #if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+                        #endif
+                    }
+                } else {
+                    uint64_t now = get_time_ns();
+                    if (now < next_send) {
+                        struct timespec ts = {
+                            .tv_sec = 0,
+                            .tv_nsec = (long)(next_send - now)
+                        };
+                        nanosleep(&ts, NULL);
+                    }
                 }
                 next_send += interval_ns;
             }
@@ -840,7 +862,6 @@ static void *tx_worker(void *arg)
             continue;
         }
 
-        uint64_t send_ns = get_time_ns();
         struct xdp_desc *desc_ring = (struct xdp_desc *)tx->ring;
 
         for (int i = 0; i < to_send; i++) {
@@ -851,10 +872,10 @@ static void *tx_worker(void *arg)
 
             uint8_t *pkt = (uint8_t *)umem + f_addr;
 
-            /* Entropy */
+            /* Entropy: random sport for RSS hash, monotonic txid to prevent alias collisions */
             uint32_t r = fast_rand32(&w->rng_state);
             uint16_t sport_host = (uint16_t)((r & 0xBFFF) | 0x4000);
-            uint16_t txid_host  = (uint16_t)(r >> 16);
+            uint16_t txid_host  = (uint16_t)(w->tx_seq++);
 
             uint16_t new_sport = htons(sport_host);
             uint16_t new_txid  = htons(txid_host);
@@ -876,18 +897,19 @@ static void *tx_worker(void *arg)
                 udp->check = (c == 0) ? 0xFFFF : c;
             }
 
-            /* Record send timestamp indexed by host TxID */
-            w->tx_timestamps[txid_host] = send_ns;
+            /* Record precise send timestamp per packet */
+            uint64_t pkt_send_ns = get_time_ns();
+            w->tx_timestamps[txid_host] = pkt_send_ns;
             int cur_ts_off = w->ts_offsets[cur_frame];
             int cur_pkt_len = w->frame_lens[cur_frame];
             if (cur_ts_off > 0) {
-                memcpy(pkt + cur_ts_off, &send_ns, 8);
+                memcpy(pkt + cur_ts_off, &pkt_send_ns, 8);
             }
 
             if (app->closed_loop) {
                 uint32_t h_idx = w->pending_head & (MAX_WINDOW_TRACK - 1);
                 w->pending_ring[h_idx].txid = txid_host;
-                w->pending_ring[h_idx].send_ns = send_ns;
+                w->pending_ring[h_idx].send_ns = pkt_send_ns;
                 w->pending_head++;
             }
 
@@ -1122,6 +1144,7 @@ static void print_usage(const char *prog)
     printf("  -q, --domain    <nome>    Nome de domínio a consultar (padrão: %s)\n", DEFAULT_DOMAIN);
     printf("  -f, --file      <arquivo> Arquivo de queries DNS (formato dnsperf)\n");
     printf("  -b, --batch     <num>     Tamanho do lote por envio/recepção (padrão: %d)\n", DEFAULT_BATCH);
+    printf("      --busy-wait, --spin   Modo Busy-Wait: rotação ativa sem dormir para máxima precisão de latência\n");
     printf("  -m, --dst-mac   <mac>     MAC de destino (auto-detectado via ARP se omitido)\n");
     printf("  -h, --help                Exibe este menu de ajuda\n");
 }
@@ -1155,6 +1178,8 @@ int main(int argc, char *argv[])
         {"file",        required_argument, 0, 'f'},
         {"batch",       required_argument, 0, 'b'},
         {"csv",         no_argument,       0, 1001},
+        {"busy-wait",   no_argument,       0, 1003},
+        {"spin",        no_argument,       0, 1003},
         {"dst-mac",     required_argument, 0, 'm'},
         {"window",      required_argument, 0, 'W'},
         {"closed-loop", required_argument, 0, 'W'},
@@ -1175,6 +1200,7 @@ int main(int argc, char *argv[])
         case 'f': strncpy(g_app.trace_file, optarg, 255); break;
         case 'b': g_app.batch_size = atoi(optarg); break;
         case 1001: g_app.csv_output = true; break;
+        case 1003: g_app.busy_wait = true; break;
         case 'm': strncpy(custom_dst_mac, optarg, 63); break;
         case 'W':
             g_app.closed_loop = true;
