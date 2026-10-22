@@ -817,8 +817,14 @@ static void *tx_worker(void *arg)
                     *comp->consumer = c_prod;
                 }
                 sendto(w->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
-                struct timespec nap = { .tv_sec = 0, .tv_nsec = 2000 }; /* 2 us */
-                nanosleep(&nap, NULL);
+                if (app->busy_wait) {
+                    #if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+                    #endif
+                } else {
+                    struct timespec nap = { .tv_sec = 0, .tv_nsec = 2000 }; /* 2 us */
+                    nanosleep(&nap, NULL);
+                }
                 continue;
             }
 
