@@ -345,6 +345,7 @@ typedef struct {
     PendingQuery       pending_ring[MAX_WINDOW_TRACK];
     uint32_t           pending_head;
     uint32_t           pending_tail;
+    volatile int       in_flight_count;
 
     /* Worker threads */
     pthread_t          tx_tid;
@@ -728,6 +729,9 @@ static void *rx_worker(void *arg)
                         }
                     }
                     w->tx_timestamps[rx_txid] = 0;
+                    if (app->closed_loop) {
+                        __atomic_fetch_sub(&w->in_flight_count, 1, __ATOMIC_RELAXED);
+                    }
                 }
             }
             w->rx_received++;
@@ -800,6 +804,7 @@ static void *tx_worker(void *arg)
                     /* Timed out */
                     w->tx_timestamps[tid] = 0;
                     w->timeouts++;
+                    __atomic_fetch_sub(&w->in_flight_count, 1, __ATOMIC_RELAXED);
                     w->pending_tail++;
                     continue;
                 }
@@ -807,8 +812,9 @@ static void *tx_worker(void *arg)
                 break;
             }
 
-            uint32_t in_flight = w->pending_head - w->pending_tail;
-            if (in_flight >= (uint32_t)worker_window) {
+            int in_flight = __atomic_load_n(&w->in_flight_count, __ATOMIC_RELAXED);
+            if (in_flight < 0) in_flight = 0;
+            if (in_flight >= worker_window) {
                 /* Window full: reap completion ring and nap briefly */
                 uint32_t c_prod = *comp->producer;
                 uint32_t c_cons = *comp->consumer;
@@ -828,7 +834,7 @@ static void *tx_worker(void *arg)
                 continue;
             }
 
-            uint32_t allowed = (uint32_t)worker_window - in_flight;
+            uint32_t allowed = (uint32_t)(worker_window - in_flight);
             if ((uint32_t)to_send > allowed) to_send = (int)allowed;
         } else {
             if (interval_ns > 0) {
@@ -918,6 +924,7 @@ static void *tx_worker(void *arg)
                 w->pending_ring[h_idx].txid = txid_host;
                 w->pending_ring[h_idx].send_ns = pkt_send_ns;
                 w->pending_head++;
+                __atomic_fetch_add(&w->in_flight_count, 1, __ATOMIC_RELAXED);
             }
 
             uint32_t slot = (t_prod + i) & tx->mask;
