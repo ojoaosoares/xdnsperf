@@ -692,6 +692,7 @@ static void *rx_worker(void *arg)
                 #if defined(__x86_64__) || defined(_M_X64)
                 __builtin_ia32_pause();
                 #endif
+                poll(&pfd, 1, 0);
             } else {
                 poll(&pfd, 1, 1);
             }
