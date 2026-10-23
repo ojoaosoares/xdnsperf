@@ -65,15 +65,15 @@
 
 /* Per-Worker UMEM Configuration */
 #define FRAME_SIZE            4096
-#define NUM_FRAMES            4096        /* 16 MiB per worker UMEM        */
+#define NUM_FRAMES            32768       /* 128 MiB per worker UMEM       */
 #define UMEM_SIZE             ((uint64_t)NUM_FRAMES * FRAME_SIZE)
 #define RX_FRAMES_COUNT       (NUM_FRAMES / 2)
 #define TX_FRAMES_COUNT       (NUM_FRAMES / 2)
 
-#define RING_SIZE_RX          2048
-#define RING_SIZE_TX          2048
-#define RING_SIZE_FILL        2048
-#define RING_SIZE_COMP        2048
+#define RING_SIZE_RX          4096
+#define RING_SIZE_TX          4096
+#define RING_SIZE_FILL        4096
+#define RING_SIZE_COMP        4096
 
 #define SOL_XDP               283
 
@@ -315,7 +315,7 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
 /* ------------------------------------------------------------------ */
 struct LoadgenApp;
 
-#define MAX_WINDOW_TRACK      8192
+#define MAX_WINDOW_TRACK      65536
 
 typedef struct {
     uint16_t txid;
@@ -406,6 +406,11 @@ typedef struct LoadgenApp {
 
     /* Flow steering rule ID (only when num_clients == 1) */
     int                flow_rule_id;
+
+    /* Multi-queue routing multiplexer */
+    int                worker_shift;
+    uint16_t           worker_seq_mask;
+    uint8_t            worker_id_mask;
 } LoadgenApp;
 
 static LoadgenApp g_app;
@@ -719,18 +724,25 @@ static void *rx_worker(void *arg)
                 struct udphdr *udp = (struct udphdr *)(pkt + 14 + (ip->ihl * 4));
                 DnsHdr *dns = (DnsHdr *)(udp + 1);
                 uint16_t rx_txid = ntohs(dns->txid);
-                uint64_t send_ns = w->tx_timestamps[rx_txid];
-                if (send_ns > 0) {
-                    uint64_t now_pkt = get_time_ns();
-                    if (now_pkt > send_ns) {
-                        uint64_t rtt_us = (now_pkt - send_ns) / 1000;
-                        if (rtt_us < 5000000ULL) { /* dnsperf -t 5s limit */
-                            lat_record(&w->lat, rtt_us);
+
+                uint8_t origin_id = (app->worker_shift < 16) ? ((rx_txid >> app->worker_shift) & app->worker_id_mask) : 0;
+                uint16_t origin_seq = rx_txid & app->worker_seq_mask;
+
+                if (origin_id < (uint8_t)app->num_clients) {
+                    XskWorker *origin_w = &app->workers[origin_id];
+                    uint64_t send_ns = origin_w->tx_timestamps[origin_seq];
+                    if (send_ns > 0) {
+                        uint64_t now_pkt = get_time_ns();
+                        if (now_pkt > send_ns) {
+                            uint64_t rtt_us = (now_pkt - send_ns) / 1000;
+                            if (rtt_us < 5000000ULL) { /* dnsperf -t 5s limit */
+                                lat_record(&origin_w->lat, rtt_us);
+                            }
                         }
-                    }
-                    w->tx_timestamps[rx_txid] = 0;
-                    if (app->closed_loop) {
-                        __atomic_fetch_sub(&w->in_flight_count, 1, __ATOMIC_RELAXED);
+                        origin_w->tx_timestamps[origin_seq] = 0;
+                        if (app->closed_loop) {
+                            __atomic_fetch_sub(&origin_w->in_flight_count, 1, __ATOMIC_RELAXED);
+                        }
                     }
                 }
             }
@@ -885,10 +897,11 @@ static void *tx_worker(void *arg)
 
             uint8_t *pkt = (uint8_t *)umem + f_addr;
 
-            /* Entropy: random sport for RSS hash, monotonic txid to prevent alias collisions */
+            /* Entropy: random sport for RSS hash, monotonic txid with encoded worker_id */
             uint32_t r = fast_rand32(&w->rng_state);
             uint16_t sport_host = (uint16_t)((r & 0xBFFF) | 0x4000);
-            uint16_t txid_host  = (uint16_t)(w->tx_seq++);
+            uint16_t seq = (uint16_t)(w->tx_seq++ & app->worker_seq_mask);
+            uint16_t txid_host = (uint16_t)(((uint16_t)(w->id & app->worker_id_mask) << app->worker_shift) | seq);
 
             uint16_t new_sport = htons(sport_host);
             uint16_t new_txid  = htons(txid_host);
@@ -912,7 +925,7 @@ static void *tx_worker(void *arg)
 
             /* Record precise send timestamp per packet */
             uint64_t pkt_send_ns = get_time_ns();
-            w->tx_timestamps[txid_host] = pkt_send_ns;
+            w->tx_timestamps[seq] = pkt_send_ns;
             int cur_ts_off = w->ts_offsets[cur_frame];
             int cur_pkt_len = w->frame_lens[cur_frame];
             if (cur_ts_off > 0) {
@@ -921,7 +934,7 @@ static void *tx_worker(void *arg)
 
             if (app->closed_loop) {
                 uint32_t h_idx = w->pending_head & (MAX_WINDOW_TRACK - 1);
-                w->pending_ring[h_idx].txid = txid_host;
+                w->pending_ring[h_idx].txid = seq;
                 w->pending_ring[h_idx].send_ns = pkt_send_ns;
                 w->pending_head++;
                 __atomic_fetch_add(&w->in_flight_count, 1, __ATOMIC_RELAXED);
@@ -1230,6 +1243,14 @@ int main(int argc, char *argv[])
 
     if (g_app.num_clients < 1) g_app.num_clients = 1;
     if (g_app.num_clients > MAX_WORKERS) g_app.num_clients = MAX_WORKERS;
+
+    int worker_bits = 0;
+    while ((1 << worker_bits) < g_app.num_clients && worker_bits < 8) {
+        worker_bits++;
+    }
+    g_app.worker_shift = 16 - worker_bits;
+    g_app.worker_seq_mask = (g_app.worker_shift < 16) ? ((1 << g_app.worker_shift) - 1) : 0xFFFF;
+    g_app.worker_id_mask = (1 << worker_bits) - 1;
 
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
