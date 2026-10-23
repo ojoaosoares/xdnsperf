@@ -478,9 +478,21 @@ static int xsk_mmap_ring(int fd, int opt, XskRing *ring, uint32_t size)
     return 0;
 }
 
-#define MAX_TRACE_DOMAINS 16384
-static char g_trace_domains[MAX_TRACE_DOMAINS][256];
-static int  g_num_trace_domains = 0;
+#define TRACE_HASH_BITS 19
+#define TRACE_HASH_SIZE (1 << TRACE_HASH_BITS) /* 524,288 buckets */
+
+static char **g_trace_domains = NULL;
+static int    g_trace_capacity = 0;
+static int    g_num_trace_domains = 0;
+
+static uint32_t hash_domain_name(const char *str)
+{
+    uint32_t hash = 5381;
+    int c;
+    while ((c = (unsigned char)*str++))
+        hash = ((hash << 5) + hash) + c;
+    return hash;
+}
 
 static int load_trace_file(const char *path)
 {
@@ -489,21 +501,63 @@ static int load_trace_file(const char *path)
         perror("fopen trace file");
         return -1;
     }
+
+    uint32_t *hash_buckets = calloc(TRACE_HASH_SIZE, sizeof(uint32_t));
+    if (!hash_buckets) {
+        perror("calloc hash_buckets");
+        fclose(f);
+        return -1;
+    }
+
     char line[512];
     g_num_trace_domains = 0;
-    while (fgets(line, sizeof(line), f) && g_num_trace_domains < MAX_TRACE_DOMAINS) {
+    while (fgets(line, sizeof(line), f)) {
         char dom[256] = {0};
         if (sscanf(line, "%255s", dom) == 1) {
             int l = strlen(dom);
             if (l > 0 && dom[l-1] == '.') dom[l-1] = 0;
-            if (strlen(dom) > 0) {
-                strncpy(g_trace_domains[g_num_trace_domains], dom, 255);
-                g_num_trace_domains++;
+            l = strlen(dom);
+            if (l == 0) continue;
+
+            /* Check deduplication in hash table */
+            uint32_t h = hash_domain_name(dom) & (TRACE_HASH_SIZE - 1);
+            bool duplicate = false;
+            while (hash_buckets[h] != 0) {
+                uint32_t existing_idx = hash_buckets[h] - 1;
+                if (existing_idx < (uint32_t)g_num_trace_domains &&
+                    strcmp(g_trace_domains[existing_idx], dom) == 0) {
+                    duplicate = true;
+                    break;
+                }
+                h = (h + 1) & (TRACE_HASH_SIZE - 1);
             }
+
+            if (duplicate) continue;
+
+            /* Add unique domain to dynamic array */
+            if (g_num_trace_domains >= g_trace_capacity) {
+                int new_cap = (g_trace_capacity == 0) ? 32768 : g_trace_capacity * 2;
+                char **tmp = realloc(g_trace_domains, new_cap * sizeof(char *));
+                if (!tmp) {
+                    fprintf(stderr, "Out of memory allocating trace domains!\n");
+                    break;
+                }
+                g_trace_domains = tmp;
+                g_trace_capacity = new_cap;
+            }
+
+            g_trace_domains[g_num_trace_domains] = strdup(dom);
+            hash_buckets[h] = (uint32_t)(g_num_trace_domains + 1);
+            g_num_trace_domains++;
         }
     }
+
+    free(hash_buckets);
     fclose(f);
-    printf("Carregados %d domínios únicos da trace '%s'\n", g_num_trace_domains, path);
+
+    printf("Carregados %d domínios únicos da trace '%s' (Memória: ~%.2f MB)\n",
+           g_num_trace_domains, path,
+           (double)(g_num_trace_domains * sizeof(char *) + g_num_trace_domains * 35) / (1024.0 * 1024.0));
     return g_num_trace_domains;
 }
 
@@ -578,7 +632,8 @@ static int init_xsk_worker(XskWorker *w)
         uint8_t *frame = (uint8_t *)xsk->umem_area + (uint64_t)i * FRAME_SIZE;
         const char *dom = app->domain;
         if (g_num_trace_domains > 0) {
-            int d_idx = (w->id * 2048 + (i - RX_FRAMES_COUNT)) % g_num_trace_domains;
+            uint32_t frames_per_worker = TX_FRAMES_COUNT;
+            uint32_t d_idx = ((uint32_t)w->id * frames_per_worker + (i - RX_FRAMES_COUNT)) % (uint32_t)g_num_trace_domains;
             dom = g_trace_domains[d_idx];
         }
         int ts_off = 0;
@@ -1211,6 +1266,7 @@ int main(int argc, char *argv[])
         {"window",      required_argument, 0, 'W'},
         {"closed-loop", required_argument, 0, 'W'},
         {"timeout",     required_argument, 0, 1002},
+        {"ednsopt",     required_argument, 0, 1004},
         {"help",        no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
@@ -1228,6 +1284,7 @@ int main(int argc, char *argv[])
         case 'b': g_app.batch_size = atoi(optarg); break;
         case 1001: g_app.csv_output = true; break;
         case 1003: g_app.busy_wait = true; break;
+        case 1004: /* EDNS option accepted for full script parity with dnspyre/dnsperf */ break;
         case 'm': strncpy(custom_dst_mac, optarg, 63); break;
         case 'W':
             g_app.closed_loop = true;
