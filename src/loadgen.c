@@ -478,23 +478,16 @@ static int xsk_mmap_ring(int fd, int opt, XskRing *ring, uint32_t size)
     return 0;
 }
 
-#define TRACE_HASH_BITS 19
-#define TRACE_HASH_SIZE (1 << TRACE_HASH_BITS) /* 524,288 buckets */
+typedef struct {
+    uint16_t len;
+    uint8_t  data[256];
+} TraceQueryPkt;
 
-static char **g_trace_domains = NULL;
-static int    g_trace_capacity = 0;
-static int    g_num_trace_domains = 0;
+static TraceQueryPkt *g_trace_pkts = NULL;
+static uint32_t       g_trace_capacity = 0;
+static uint32_t       g_num_trace_pkts = 0;
 
-static uint32_t hash_domain_name(const char *str)
-{
-    uint32_t hash = 5381;
-    int c;
-    while ((c = (unsigned char)*str++))
-        hash = ((hash << 5) + hash) + c;
-    return hash;
-}
-
-static int load_trace_file(const char *path)
+static int load_trace_file(LoadgenApp *app, const char *path)
 {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -502,15 +495,8 @@ static int load_trace_file(const char *path)
         return -1;
     }
 
-    uint32_t *hash_buckets = calloc(TRACE_HASH_SIZE, sizeof(uint32_t));
-    if (!hash_buckets) {
-        perror("calloc hash_buckets");
-        fclose(f);
-        return -1;
-    }
-
     char line[512];
-    g_num_trace_domains = 0;
+    g_num_trace_pkts = 0;
     while (fgets(line, sizeof(line), f)) {
         char dom[256] = {0};
         if (sscanf(line, "%255s", dom) == 1) {
@@ -519,46 +505,36 @@ static int load_trace_file(const char *path)
             l = strlen(dom);
             if (l == 0) continue;
 
-            /* Check deduplication in hash table */
-            uint32_t h = hash_domain_name(dom) & (TRACE_HASH_SIZE - 1);
-            bool duplicate = false;
-            while (hash_buckets[h] != 0) {
-                uint32_t existing_idx = hash_buckets[h] - 1;
-                if (existing_idx < (uint32_t)g_num_trace_domains &&
-                    strcmp(g_trace_domains[existing_idx], dom) == 0) {
-                    duplicate = true;
-                    break;
-                }
-                h = (h + 1) & (TRACE_HASH_SIZE - 1);
-            }
-
-            if (duplicate) continue;
-
-            /* Add unique domain to dynamic array */
-            if (g_num_trace_domains >= g_trace_capacity) {
-                int new_cap = (g_trace_capacity == 0) ? 32768 : g_trace_capacity * 2;
-                char **tmp = realloc(g_trace_domains, new_cap * sizeof(char *));
+            if (g_num_trace_pkts >= g_trace_capacity) {
+                uint32_t new_cap = (g_trace_capacity == 0) ? 131072 : g_trace_capacity * 2;
+                TraceQueryPkt *tmp = realloc(g_trace_pkts, (size_t)new_cap * sizeof(TraceQueryPkt));
                 if (!tmp) {
-                    fprintf(stderr, "Out of memory allocating trace domains!\n");
+                    fprintf(stderr, "Out of memory allocating trace packets!\n");
                     break;
                 }
-                g_trace_domains = tmp;
+                g_trace_pkts = tmp;
                 g_trace_capacity = new_cap;
             }
 
-            g_trace_domains[g_num_trace_domains] = strdup(dom);
-            hash_buckets[h] = (uint32_t)(g_num_trace_domains + 1);
-            g_num_trace_domains++;
+            int ts_off = 0;
+            int plen = build_dns_query_packet(g_trace_pkts[g_num_trace_pkts].data,
+                                              sizeof(g_trace_pkts[g_num_trace_pkts].data),
+                                              app->src_mac, app->dst_mac,
+                                              app->src_ip, app->dst_ip,
+                                              55555, dom, &ts_off);
+            if (plen > 0) {
+                g_trace_pkts[g_num_trace_pkts].len = (uint16_t)plen;
+                g_num_trace_pkts++;
+            }
         }
     }
 
-    free(hash_buckets);
     fclose(f);
 
-    printf("Carregados %d domínios únicos da trace '%s' (Memória: ~%.2f MB)\n",
-           g_num_trace_domains, path,
-           (double)(g_num_trace_domains * sizeof(char *) + g_num_trace_domains * 35) / (1024.0 * 1024.0));
-    return g_num_trace_domains;
+    printf("Carregadas %u queries da trace '%s' sem desduplicacao (Memoria: %.2f MB)\n",
+           g_num_trace_pkts, path,
+           (double)(g_num_trace_pkts * sizeof(TraceQueryPkt)) / (1024.0 * 1024.0));
+    return g_num_trace_pkts;
 }
 
 static int init_xsk_worker(XskWorker *w)
@@ -630,19 +606,16 @@ static int init_xsk_worker(XskWorker *w)
     /* 7. Pre-populate TX frames with DNS queries */
     for (uint32_t i = RX_FRAMES_COUNT; i < NUM_FRAMES; i++) {
         uint8_t *frame = (uint8_t *)xsk->umem_area + (uint64_t)i * FRAME_SIZE;
-        const char *dom = app->domain;
-        if (g_num_trace_domains > 0) {
-            uint32_t frames_per_worker = TX_FRAMES_COUNT;
-            uint32_t d_idx = ((uint32_t)w->id * frames_per_worker + (i - RX_FRAMES_COUNT)) % (uint32_t)g_num_trace_domains;
-            dom = g_trace_domains[d_idx];
+        if (g_num_trace_pkts > 0) {
+            uint32_t idx = ((uint32_t)w->id * TX_FRAMES_COUNT + (i - RX_FRAMES_COUNT)) % g_num_trace_pkts;
+            memcpy(frame, g_trace_pkts[idx].data, g_trace_pkts[idx].len);
+            w->frame_lens[i] = g_trace_pkts[idx].len;
+            w->ts_offsets[i] = 0;
+        } else {
+            memcpy(frame, app->template_buf, app->template_len);
+            w->frame_lens[i] = app->template_len;
+            w->ts_offsets[i] = app->ts_offset;
         }
-        int ts_off = 0;
-        int len = build_dns_query_packet(frame, FRAME_SIZE,
-                                         app->src_mac, app->dst_mac,
-                                         app->src_ip, app->dst_ip,
-                                         55555, dom, &ts_off);
-        w->frame_lens[i] = len;
-        w->ts_offsets[i] = ts_off;
     }
     xsk->tx_frame_idx = RX_FRAMES_COUNT;
 
@@ -651,13 +624,16 @@ static int init_xsk_worker(XskWorker *w)
         .sxdp_family   = AF_XDP,
         .sxdp_ifindex  = app->ifindex,
         .sxdp_queue_id = w->queue_id,
-        .sxdp_flags    = XDP_COPY,
+        .sxdp_flags    = XDP_ZEROCOPY,
     };
     if (bind(xsk->fd, (struct sockaddr *)&sxdp, sizeof(sxdp)) < 0) {
-        sxdp.sxdp_flags = 0;
+        sxdp.sxdp_flags = XDP_COPY;
         if (bind(xsk->fd, (struct sockaddr *)&sxdp, sizeof(sxdp)) < 0) {
-            perror("bind(AF_XDP)");
-            return -errno;
+            sxdp.sxdp_flags = 0;
+            if (bind(xsk->fd, (struct sockaddr *)&sxdp, sizeof(sxdp)) < 0) {
+                perror("bind(AF_XDP)");
+                return -errno;
+            }
         }
     }
 
@@ -741,6 +717,17 @@ static void *rx_worker(void *arg)
     struct xdp_desc rxd[app->batch_size];
 
     prctl(PR_SET_TIMERSLACK, 1);
+
+    /* Pin RX worker to sibling hyperthread */
+    int num_cpus_rx = sysconf(_SC_NPROCESSORS_ONLN);
+    if (num_cpus_rx > 0) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        int half = num_cpus_rx / 2;
+        int target_cpu = (half > 0) ? ((w->id % half) + half) : (w->id % num_cpus_rx);
+        CPU_SET(target_cpu, &cpuset);
+        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    }
 
     while (app->running) {
         uint32_t cons = *rx->consumer;
@@ -828,6 +815,17 @@ static void *tx_worker(void *arg)
 
     prctl(PR_SET_TIMERSLACK, 1);
 
+    /* Pin TX worker to dedicated physical core */
+    int num_cpus_tx = sysconf(_SC_NPROCESSORS_ONLN);
+    if (num_cpus_tx > 0) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        int half = num_cpus_tx / 2;
+        int target_cpu = (half > 0) ? (w->id % half) : (w->id % num_cpus_tx);
+        CPU_SET(target_cpu, &cpuset);
+        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    }
+
     /* Per-worker rate limit (Open-Loop only) */
     uint64_t worker_rate = (app->num_clients > 0 && app->target_rate > 0)
                          ? (app->target_rate / app->num_clients)
@@ -850,6 +848,7 @@ static void *tx_worker(void *arg)
     uint64_t frame_start = RX_FRAMES_COUNT;
     uint64_t frame_count = TX_FRAMES_COUNT;
     uint64_t cur_frame = frame_start;
+    uint32_t trace_idx = (uint32_t)w->id;
 
     while (app->running) {
         int to_send = batch_sz;
@@ -952,6 +951,19 @@ static void *tx_worker(void *arg)
 
             uint8_t *pkt = (uint8_t *)umem + f_addr;
 
+            int cur_pkt_len;
+            if (g_num_trace_pkts > 0) {
+                const TraceQueryPkt *tp = &g_trace_pkts[trace_idx];
+                trace_idx += (uint32_t)app->num_clients;
+                if (trace_idx >= g_num_trace_pkts)
+                    trace_idx = (uint32_t)w->id;
+
+                memcpy(pkt, tp->data, tp->len);
+                cur_pkt_len = tp->len;
+            } else {
+                cur_pkt_len = w->frame_lens[cur_frame];
+            }
+
             /* Entropy: random sport for RSS hash, monotonic txid with encoded worker_id */
             uint32_t r = fast_rand32(&w->rng_state);
             uint16_t sport_host = (uint16_t)((r & 0xBFFF) | 0x4000);
@@ -982,7 +994,6 @@ static void *tx_worker(void *arg)
             uint64_t pkt_send_ns = get_time_ns();
             w->tx_timestamps[seq] = pkt_send_ns;
             int cur_ts_off = w->ts_offsets[cur_frame];
-            int cur_pkt_len = w->frame_lens[cur_frame];
             if (cur_ts_off > 0) {
                 memcpy(pkt + cur_ts_off, &pkt_send_ns, 8);
             }
@@ -1393,22 +1404,26 @@ int main(int argc, char *argv[])
     g_app.prog_recv_fd = bpf_program__fd(g_app.skel->progs.dns_receiver);
     g_app.xsk_map_fd   = bpf_map__fd(g_app.skel->maps.xsk_map);
 
-    /* Attach dns_receiver to physical NIC ingress */
-    g_app.attach_flags = XDP_FLAGS_SKB_MODE;
+    /* Attach dns_receiver to physical NIC ingress (prefer Native Driver mode) */
+    g_app.attach_flags = XDP_FLAGS_DRV_MODE;
     if (bpf_xdp_attach(g_app.ifindex, g_app.prog_recv_fd, g_app.attach_flags, NULL) < 0) {
-        g_app.attach_flags = XDP_FLAGS_DRV_MODE;
+        printf("Aviso: Falha ao anexar em DRV_MODE (%s). Tentando SKB_MODE (Generic)...\n", strerror(errno));
+        g_app.attach_flags = XDP_FLAGS_SKB_MODE;
         if (bpf_xdp_attach(g_app.ifindex, g_app.prog_recv_fd, g_app.attach_flags, NULL) < 0) {
             perror("bpf_xdp_attach(dns_receiver)");
             loadgen_bpf__destroy(g_app.skel);
             return 1;
         }
+        printf("eBPF XDP dns_receiver anexado em SKB_MODE (Generic) a %s (ifindex=%d).\n",
+               g_app.ifname, g_app.ifindex);
+    } else {
+        printf("eBPF XDP dns_receiver anexado com sucesso em DRV_MODE (Native Driver) a %s (ifindex=%d).\n",
+               g_app.ifname, g_app.ifindex);
     }
-    printf("eBPF XDP dns_receiver anexado com sucesso a %s (ifindex=%d).\n",
-           g_app.ifname, g_app.ifindex);
 
     /* Load trace file if provided */
     if (strlen(g_app.trace_file) > 0) {
-        if (load_trace_file(g_app.trace_file) < 0) {
+        if (load_trace_file(&g_app, g_app.trace_file) < 0) {
             fprintf(stderr, "Erro ao carregar arquivo de trace %s\n", g_app.trace_file);
             return 1;
         }
