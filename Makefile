@@ -57,7 +57,7 @@ USER_CFLAGS = -O2 -g -Wall -Wextra \
               -I$(INC_DIR)
 
 USER_LDFLAGS = -L$(LIBBPF_DIR) \
-               -l:libbpf.a \
+               -lbpf \
                -lelf -lz \
                -lpthread -lm
 

@@ -106,17 +106,21 @@ static void lat_init(LatencyHist *h)
 static inline void lat_record(LatencyHist *h, uint64_t us)
 {
     uint64_t bucket = (us < LAT_BUCKETS) ? us : (LAT_BUCKETS - 1);
-    h->counts[bucket]++;
-    h->total++;
-    h->sum_us += us;
+    __atomic_fetch_add(&h->counts[bucket], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&h->total, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&h->sum_us, us, __ATOMIC_RELAXED);
     if (us < h->min_us) h->min_us = us;
     if (us > h->max_us) h->max_us = us;
 }
 
 static double lat_percentile(const LatencyHist *h, double p)
 {
-    if (h->total == 0) return 0.0;
-    uint64_t target = (uint64_t)(h->total * p / 100.0);
+    uint64_t actual_total = 0;
+    for (int i = 0; i < LAT_BUCKETS; i++)
+        actual_total += h->counts[i];
+    if (actual_total == 0) return 0.0;
+    uint64_t target = (uint64_t)(actual_total * p / 100.0);
+    if (target == 0) target = 1;
     uint64_t cum = 0;
     for (int i = 0; i < LAT_BUCKETS; i++) {
         cum += h->counts[i];
@@ -267,15 +271,15 @@ static int build_dns_query_packet(uint8_t *buf, int max_len,
     *p++ = 0;              /* Extended RCODE: 0 */
     *p++ = 0;              /* EDNS version: 0 */
     *p++ = 0; *p++ = 0;    /* Z flags: 0 */
-    *p++ = 0; *p++ = 16;   /* RDLENGTH: 16 (4B option header + 12B cookie) */
+    *p++ = 0; *p++ = 20;   /* RDLENGTH: 20 (4B option header + 16B cookie) */
     *p++ = 0; *p++ = 10;   /* Option Code: 10 (DNS Cookie) */
-    *p++ = 0; *p++ = 12;   /* Option Length: 12 bytes */
-    /* 12 bytes cookie: 11223344556677889900aabb */
-    static const uint8_t cookie[12] = {
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb
+    *p++ = 0; *p++ = 16;   /* Option Length: 16 bytes */
+    /* 16 bytes RFC 7873 cookie (8B client + 8B server) -> 31 bytes total padding for adjust_tail */
+    static const uint8_t cookie[16] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
     };
-    memcpy(p, cookie, 12);
-    p += 12;
+    memcpy(p, cookie, 16);
+    p += 16;
 
     if (out_ts_offset) *out_ts_offset = 0;
 
@@ -335,6 +339,10 @@ typedef struct {
 
     /* Per-worker lock-free latency histogram */
     LatencyHist        lat;
+    LatencyHist        lat_hw;   /* SmartNIC Hardware Cache Hits (ip->ttl == 255) */
+    LatencyHist        lat_drv;  /* Driver Cache Hits (ip->ttl == 128) */
+    LatencyHist        lat_usr;  /* Userspace Resolver Hits (ip->ttl == 64 or other) */
+    LatencyHist        lat_miss; /* Fallback Misses to Host (ip->ttl != 255) */
 
     /* Per-worker atomic counters */
     volatile uint64_t  tx_sent;
@@ -374,6 +382,7 @@ typedef struct LoadgenApp {
     char               domain[256];
     char               trace_file[256];
     int                duration_s;
+    int                warmup_s;
     uint64_t           target_rate;
     int                batch_size;
     int                num_clients;
@@ -645,6 +654,10 @@ static int init_xsk_worker(XskWorker *w)
     }
 
     lat_init(&w->lat);
+    lat_init(&w->lat_hw);
+    lat_init(&w->lat_drv);
+    lat_init(&w->lat_usr);
+    lat_init(&w->lat_miss);
     w->rng_state = (uint32_t)time(NULL) ^ (w->id * 0x9e3779b9) ^ getpid();
 
     return 0;
@@ -736,13 +749,11 @@ static void *rx_worker(void *arg)
 
         uint32_t count = prod - cons;
         if (count == 0) {
-            if (app->busy_wait) {
-                #if defined(__x86_64__) || defined(_M_X64)
-                __builtin_ia32_pause();
-                #endif
-                poll(&pfd, 1, 0);
-            } else {
-                poll(&pfd, 1, 1);
+            #if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+            #endif
+            if (!app->busy_wait) {
+                poll(&pfd, 1, 0); /* Non-blocking kick to driver */
             }
             continue;
         }
@@ -779,16 +790,25 @@ static void *rx_worker(void *arg)
                             uint64_t rtt_us = (now_pkt - send_ns) / 1000;
                             if (rtt_us < 5000000ULL) { /* dnsperf -t 5s limit */
                                 lat_record(&origin_w->lat, rtt_us);
+                                if (ip->ttl == 255) {
+                                    lat_record(&origin_w->lat_hw, rtt_us);
+                                } else if (ip->ttl == 128) {
+                                    lat_record(&origin_w->lat_drv, rtt_us);
+                                    lat_record(&origin_w->lat_miss, rtt_us);
+                                } else {
+                                    lat_record(&origin_w->lat_usr, rtt_us);
+                                    lat_record(&origin_w->lat_miss, rtt_us);
+                                }
                             }
                         }
                         origin_w->tx_timestamps[origin_seq] = 0;
                         if (app->closed_loop) {
                             __atomic_fetch_sub(&origin_w->in_flight_count, 1, __ATOMIC_RELAXED);
                         }
+                        origin_w->rx_received++;
                     }
                 }
             }
-            w->rx_received++;
         }
 
         /* Recycle descriptors back to Fill Ring */
@@ -832,7 +852,7 @@ static void *tx_worker(void *arg)
                          : 0;
     uint64_t interval_ns = 0;
     if (!app->closed_loop && worker_rate > 0) {
-        interval_ns = (1000000000ULL * batch_sz) / worker_rate;
+        interval_ns = 1000000000ULL / worker_rate;
     }
     uint64_t next_send = get_time_ns();
 
@@ -851,7 +871,7 @@ static void *tx_worker(void *arg)
     uint32_t trace_idx = (uint32_t)w->id;
 
     while (app->running) {
-        int to_send = batch_sz;
+        int to_send = (!app->closed_loop && worker_rate > 0) ? 1 : batch_sz;
 
         if (app->closed_loop) {
             uint64_t now_check = get_time_ns();
@@ -904,6 +924,7 @@ static void *tx_worker(void *arg)
             if ((uint32_t)to_send > allowed) to_send = (int)allowed;
         } else {
             if (interval_ns > 0) {
+                uint64_t now = get_time_ns();
                 if (app->busy_wait) {
                     while (get_time_ns() < next_send) {
                         #if defined(__x86_64__) || defined(_M_X64)
@@ -911,17 +932,37 @@ static void *tx_worker(void *arg)
                         #endif
                     }
                 } else {
-                    uint64_t now = get_time_ns();
                     if (now < next_send) {
-                        struct timespec ts = {
-                            .tv_sec = 0,
-                            .tv_nsec = (long)(next_send - now)
-                        };
-                        nanosleep(&ts, NULL);
+                        uint64_t diff = next_send - now;
+                        if (diff > 2000000ULL) {
+                            struct timespec ts = {
+                                .tv_sec = 0,
+                                .tv_nsec = (long)(diff - 1000000ULL)
+                            };
+                            nanosleep(&ts, NULL);
+                        }
+                        while (get_time_ns() < next_send) {
+                            #if defined(__x86_64__) || defined(_M_X64)
+                            __builtin_ia32_pause();
+                            #endif
+                        }
                     }
                 }
-                next_send += interval_ns;
+                now = get_time_ns();
+                if (next_send < now) {
+                    next_send = now + interval_ns;
+                } else {
+                    next_send += interval_ns;
+                }
             }
+        }
+
+        /* Always reap completion ring to prevent TX ring starvation */
+        uint32_t c_prod = *comp->producer;
+        uint32_t c_cons = *comp->consumer;
+        __sync_synchronize();
+        if (c_prod != c_cons) {
+            *comp->consumer = c_prod;
         }
 
         /* Check TX ring capacity */
@@ -964,10 +1005,10 @@ static void *tx_worker(void *arg)
                 cur_pkt_len = w->frame_lens[cur_frame];
             }
 
-            /* Entropy: random sport for RSS hash, monotonic txid with encoded worker_id */
-            uint32_t r = fast_rand32(&w->rng_state);
-            uint16_t sport_host = (uint16_t)((r & 0xBFFF) | 0x4000);
+            /* Bounded sport pool per worker: 256 ports each (total 1,536 across 6 workers) */
+            /* Prevents Intel X710 ATR/Flow Director table exhaustion (16k limit) */
             uint16_t seq = (uint16_t)(w->tx_seq++ & app->worker_seq_mask);
+            uint16_t sport_host = (uint16_t)(0x4000 + ((w->id & 0x1F) << 8) + (seq & 0xFF));
             uint16_t txid_host = (uint16_t)(((uint16_t)(w->id & app->worker_id_mask) << app->worker_shift) | seq);
 
             uint16_t new_sport = htons(sport_host);
@@ -1013,6 +1054,12 @@ static void *tx_worker(void *arg)
 
         __sync_synchronize();
         *tx->producer = t_prod + to_send;
+
+        uint64_t actual_send_ns = get_time_ns();
+        for (int i = 0; i < to_send; i++) {
+            uint16_t s = (uint16_t)((w->tx_seq - to_send + i) & app->worker_seq_mask);
+            w->tx_timestamps[s] = actual_send_ns;
+        }
 
         sendto(w->xsk.fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
 
@@ -1157,6 +1204,55 @@ static void print_final_dnsperf_summary(LoadgenApp *app, double duration)
     printf("    95th percentile: %.3f\n", lat_percentile(&snap, 95.0));
     printf("    99th percentile: %.3f\n", lat_percentile(&snap, 99.0));
     printf("  99.9th percentile: %.3f\n", lat_percentile(&snap, 99.9));
+
+    static LatencyHist snap_hw, snap_drv, snap_usr, snap_miss;
+    lat_init(&snap_hw);
+    lat_init(&snap_drv);
+    lat_init(&snap_usr);
+    lat_init(&snap_miss);
+    for (int i = 0; i < app->num_clients; i++) {
+        for (int b = 0; b < LAT_BUCKETS; b++) {
+            snap_hw.counts[b] += app->workers[i].lat_hw.counts[b];
+            snap_drv.counts[b] += app->workers[i].lat_drv.counts[b];
+            snap_usr.counts[b] += app->workers[i].lat_usr.counts[b];
+            snap_miss.counts[b] += app->workers[i].lat_miss.counts[b];
+        }
+        snap_hw.total += app->workers[i].lat_hw.total;
+        snap_drv.total += app->workers[i].lat_drv.total;
+        snap_usr.total += app->workers[i].lat_usr.total;
+        snap_miss.total += app->workers[i].lat_miss.total;
+    }
+    uint64_t count_gt_1ms = 0;
+    uint64_t count_gt_5ms = 0;
+    for (int b = 1000; b < LAT_BUCKETS; b++) count_gt_1ms += snap_hw.counts[b];
+    for (int b = 5000; b < LAT_BUCKETS; b++) count_gt_5ms += snap_hw.counts[b];
+    
+    uint64_t c_under_100us = 0, c_100_1ms = 0, c_1_5ms = 0, c_5_10ms = 0, c_gt_10ms = 0;
+    for (int b = 0; b < LAT_BUCKETS; b++) {
+        uint64_t c = snap_hw.counts[b];
+        if (b < 100) c_under_100us += c;
+        else if (b < 1000) c_100_1ms += c;
+        else if (b < 5000) c_1_5ms += c;
+        else if (b < 10000) c_5_10ms += c;
+        else c_gt_10ms += c;
+    }
+    printf("    [DISTRIBUTION HW] <100us: %lu (%.2f%%) | 100us-1ms: %lu (%.2f%%) | 1-5ms: %lu (%.2f%%) | 5-10ms: %lu (%.2f%%) | >10ms: %lu (%.2f%%)\n",
+           c_under_100us, (double)c_under_100us/snap_hw.total*100,
+           c_100_1ms, (double)c_100_1ms/snap_hw.total*100,
+           c_1_5ms, (double)c_1_5ms/snap_hw.total*100,
+           c_5_10ms, (double)c_5_10ms/snap_hw.total*100,
+           c_gt_10ms, (double)c_gt_10ms/snap_hw.total*100);
+printf("    [HW Diagnostic] Total queries: %lu | >1ms: %lu (%.4f%%) | >5ms: %lu (%.4f%%)\n",
+           snap_hw.total, count_gt_1ms, (double)count_gt_1ms / snap_hw.total * 100.0,
+           count_gt_5ms, (double)count_gt_5ms / snap_hw.total * 100.0);
+    printf("    [HW Hits] Total: %lu | p50: %.3f ms | p99: %.3f ms | p99.9: %.3f ms\n",
+           snap_hw.total, lat_percentile(&snap_hw, 50.0), lat_percentile(&snap_hw, 99.0), lat_percentile(&snap_hw, 99.9));
+    printf("    [Driver Hits] Total: %lu | p50: %.3f ms | p99: %.3f ms | p99.9: %.3f ms\n",
+           snap_drv.total, lat_percentile(&snap_drv, 50.0), lat_percentile(&snap_drv, 99.0), lat_percentile(&snap_drv, 99.9));
+    printf("    [Userspace Hits] Total: %lu | p50: %.3f ms | p99: %.3f ms | p99.9: %.3f ms\n",
+           snap_usr.total, lat_percentile(&snap_usr, 50.0), lat_percentile(&snap_usr, 99.0), lat_percentile(&snap_usr, 99.9));
+    printf("    [Host Misses] Total: %lu | p50: %.3f ms | p99: %.3f ms | p99.9: %.3f ms\n",
+           snap_miss.total, lat_percentile(&snap_miss, 50.0), lat_percentile(&snap_miss, 99.0), lat_percentile(&snap_miss, 99.9));
     printf("\n");
     printf("  DNS Query Throughput: %.0f qps\n\n", qps);
 }
@@ -1271,6 +1367,7 @@ int main(int argc, char *argv[])
         {"file",        required_argument, 0, 'f'},
         {"batch",       required_argument, 0, 'b'},
         {"csv",         no_argument,       0, 1001},
+        {"warmup",      required_argument, 0, 'w'},
         {"busy-wait",   no_argument,       0, 1003},
         {"spin",        no_argument,       0, 1003},
         {"dst-mac",     required_argument, 0, 'm'},
@@ -1283,12 +1380,13 @@ int main(int argc, char *argv[])
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:f:b:m:W:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:i:s:d:r:q:f:b:m:W:w:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c': g_app.num_clients = atoi(optarg); break;
         case 'i': strncpy(g_app.ifname, optarg, IFNAMSIZ - 1); break;
         case 's': strncpy(g_app.server_ip, optarg, 63); break;
         case 'd': g_app.duration_s = atoi(optarg); break;
+        case 'w': g_app.warmup_s = atoi(optarg); break;
         case 'r': g_app.target_rate = (uint64_t)atoll(optarg); break;
         case 'q': strncpy(g_app.domain, optarg, 255); break;
         case 'f': strncpy(g_app.trace_file, optarg, 255); break;
@@ -1456,13 +1554,32 @@ int main(int argc, char *argv[])
         pthread_create(&w->tx_tid, NULL, tx_worker, w);
     }
 
+    if (g_app.warmup_s > 0) {
+        printf("[Warmup] Executando warmup ativo de %d segundos...\n", g_app.warmup_s);
+        sleep(g_app.warmup_s);
+        for (int i = 0; i < g_app.num_clients; i++) {
+            memset((void *)g_app.workers[i].tx_timestamps, 0, sizeof(g_app.workers[i].tx_timestamps));
+            lat_init(&g_app.workers[i].lat);
+            lat_init(&g_app.workers[i].lat_hw);
+            lat_init(&g_app.workers[i].lat_drv);
+            lat_init(&g_app.workers[i].lat_usr);
+            lat_init(&g_app.workers[i].lat_miss);
+            g_app.workers[i].tx_sent = 0;
+            g_app.workers[i].rx_received = 0;
+            g_app.workers[i].timeouts = 0;
+            g_app.workers[i].in_flight_count = 0;
+            g_app.workers[i].pending_head = 0;
+            g_app.workers[i].pending_tail = 0;
+        }
+        printf("[Warmup] Concluido! Iniciando medicao oficial (%d s)...\n\n", g_app.duration_s);
+    }
+
     pthread_t th_stats;
     pthread_create(&th_stats, NULL, stats_worker, &g_app);
 
-    printf("\nIniciando geração de carga...\n\n");
+    printf("\nIniciando medicao oficial de carga...\n\n");
     struct timespec t_start, t_end;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
-
     if (g_app.duration_s > 0) {
         sleep(g_app.duration_s);
         g_app.running = false;
