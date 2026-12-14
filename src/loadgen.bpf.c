@@ -187,13 +187,25 @@ int dns_receiver(struct xdp_md *ctx)
     if ((void *)(udp + 1) > data_end)
         return XDP_PASS;
 
-    /* Only DNS responses (src port == 53) */
+    /* Must NOT be a query destined to local DNS server (port 53) */
+    if (udp->dest == bpf_htons(53))
+        return XDP_PASS;
+
+    /* Only packets from DNS server port 53 */
     if (udp->source != bpf_htons(53))
+        return XDP_PASS;
+
+    /* Strictly DNS responses only: check DNS header and QR flag (0x8000) */
+    struct dnshdr *dns = (void *)(udp + 1);
+    if ((void *)(dns + 1) > data_end)
+        return XDP_PASS;
+
+    if ((bpf_ntohs(dns->flags) & 0x8000) == 0)
         return XDP_PASS;
 
     stats_inc(STAT_RX_RECEIVED);
 
-    /* Redirect to AF_XDP socket at queue index 0 */
+    /* Redirect to AF_XDP socket at queue index */
     return bpf_redirect_map(&xsk_map, ctx->rx_queue_index, XDP_PASS);
 }
 
